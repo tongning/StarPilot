@@ -9,6 +9,7 @@ from opendbc.car.toyota.pedal import supports_standstill_resume
 from openpilot.starpilot.longitudinal.toyota_output_policy import (
   COROLLA, COROLLA_PRERELEASE_ACCEL, ToyotaOutputPolicy, development_enabled, production_enabled,
 )
+from openpilot.starpilot.longitudinal.toyota_soft_stop import ToyotaSoftStop, eligible as toyota_soft_stop_eligible
 from openpilot.starpilot.longitudinal.ioniq6_start import Ioniq6StartPolicy, StartEvidence, eligible as ioniq6_start_eligible
 from openpilot.starpilot.longitudinal.vehicle_policy import policy_for as vehicle_policy_for, stopping_decel_rate, stopping_policy_for
 from opendbc.car.gm.longitudinal import GMPedalLongitudinalPolicy, GMPedalStartPolicy, volt_sng_resume_policy_for
@@ -52,6 +53,7 @@ class LongitudinalExtension:
     self.toyota_pedal_resume = supports_standstill_resume(CP)
     self.toyota_output = ToyotaOutputPolicy(CP) if toyota_production or development_enabled(CP) else None
     self.corolla_prerelease = False
+    self.toyota_soft_stop = ToyotaSoftStop() if toyota_soft_stop_eligible(CP) else None
     self.ioniq6_start = Ioniq6StartPolicy() if ioniq6_start_eligible(CP) else None
     self.force_stop_distance_braking = distance_braking_eligible(CP)
     # Accord 11G alpha long: follow a clearly stronger planner target during the final stop
@@ -74,6 +76,8 @@ class LongitudinalExtension:
       self.vehicle_policy.reset()
     if self.toyota_output is not None:
       self.toyota_output.reset()
+    if reset_start and self.toyota_soft_stop is not None:
+      self.toyota_soft_stop.reset()
     if reset_start and self.stopping_policy is not None:
       self.stopping_policy.reset()
     if reset_start and self.ioniq6_start is not None:
@@ -150,6 +154,8 @@ class LongitudinalExtension:
       output_accel = max(output_accel, COROLLA_PRERELEASE_ACCEL)
     if self.honda_canfd_stop is not None:
       output_accel = self.honda_canfd_stop(output_accel, a_target, should_stop, CS.vEgo, CS.brakePressed)
+    if self.toyota_soft_stop is not None:
+      output_accel = self.toyota_soft_stop.update(output_accel, a_target, CS)
     return output_accel
 
   def starting_output(self, pid, a_target, accel_limits, context):
@@ -218,6 +224,8 @@ class LongitudinalExtension:
       output_accel = self.stopping_policy.shape_output(float(output_accel), a_target, error, CS, last_output)
     if self.bolt_mode is not None:
       output_accel = self.bolt_mode.shape(float(output_accel), last_output)
+    if self.toyota_soft_stop is not None:
+      output_accel = self.toyota_soft_stop.update(output_accel, a_target, CS)
     return output_accel
 
 
