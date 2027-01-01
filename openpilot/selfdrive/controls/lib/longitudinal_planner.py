@@ -47,6 +47,7 @@ from openpilot.starpilot.longitudinal.enhanced_stop_braking import distance_targ
 from openpilot.starpilot.longitudinal.follow_jerk import FollowJerk
 from openpilot.starpilot.longitudinal.highlander_cruise import owner_for as highlander_cruise_owner
 from openpilot.starpilot.longitudinal.lead_takeoff import LeadTakeoff, project as project_takeoff
+from openpilot.starpilot.longitudinal.toyota_steady_braking import StoppedLead, owner_for as steady_braking_owner
 from openpilot.starpilot.longitudinal.hkg_vision_stop import owner_for as vision_stop_owner
 from openpilot.starpilot.car.ford.stopped_lead import owner_for as ford_stop_owner
 from openpilot.starpilot.car.volkswagen.stopped_lead import owner_for as vw_stop_owner
@@ -205,6 +206,7 @@ class LongitudinalPlanner:
     self.follow_jerk = FollowJerk(CP)
     self.vehicle_cost_owner = planner_cost_owner(CP)
     self.lead_takeoff = LeadTakeoff()
+    self.steady_braking = steady_braking_owner(CP, dt)
     self.traffic_coast = TrafficCoast(self.dt) if traffic_coast_supported(CP) else None
     self.button_cruise = highlander_cruise_owner(CP, dt)
     self.vehicle_far_follow = far_follow_owner(CP, dt)
@@ -707,6 +709,17 @@ class LongitudinalPlanner:
       candidates.append((self.force_stop_plan.model_sign_accel, LongitudinalPlanSource.cruise, False))
     if e2e_active:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
+    if self.steady_braking is not None:
+      stopped_lead = leads[0]
+      steady_target = self.steady_braking.update(
+        allowed=bool(not reset_state and sm['carControl'].longActive and cs.canValid and not cs.canTimeout and not cs.standstill and
+                     not cs.gasPressed and not cs.brakePressed and
+                     all(fresh_service(sm, name, drive_id, sample_now_ns) for name in ('carState', 'radarState', 'modelV2'))),
+        v_ego=float(v_ego), previous_target=float(a_prev),
+        lead=StoppedLead(bool(stopped_lead.present), bool(stopped_lead.radar), float(stopped_lead.modelProb),
+                         float(stopped_lead.dRel), float(stopped_lead.vLead), float(stopped_lead.yRel)))
+      if steady_target is not None:
+        candidates.append((steady_target, LongitudinalPlanSource.lead0, False))
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     extra_boost_ceiling = min(extra_boost_model, output_a_target)
