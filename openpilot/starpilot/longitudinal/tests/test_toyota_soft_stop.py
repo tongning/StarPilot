@@ -38,10 +38,17 @@ class TestToyotaSoftStop(unittest.TestCase):
       previous, speed = output, speed + output * 0.01
     self.assertGreater(previous, -0.5)
 
-  def test_hard_braking_is_untouched_for_the_rest_of_the_stop(self):
+  def test_emergency_braking_is_untouched_for_the_rest_of_the_stop(self):
     policy = ToyotaSoftStop()
-    self.assertEqual(policy.update(-2.5, -2.5, state(1.0)), -2.5)
+    self.assertEqual(policy.update(-3.0, -3.0, state(1.0)), -3.0)
     self.assertEqual(policy.update(-1.0, -1.0, state(0.5)), -1.0)
+
+  def test_firm_braking_passes_through_and_eases_once_the_planner_relaxes(self):
+    policy = ToyotaSoftStop()
+    self.assertEqual(policy.update(-1.8, -1.8, state(1.2)), -1.8)
+    outputs = [policy.update(-1.0, -1.0, state(0.4)) for _ in range(80)]
+    self.assertTrue(all(b - a <= 0.0201 for a, b in zip([-1.8, *outputs], outputs, strict=False)))
+    self.assertGreater(outputs[-1], -0.5)
 
   def test_stronger_request_mid_ease_passes_straight_through(self):
     policy = ToyotaSoftStop()
@@ -56,6 +63,14 @@ class TestToyotaSoftStop(unittest.TestCase):
     for _ in range(MAX_EASE_FRAMES + 1):
       output = policy.update(-1.0, -1.0, state(0.4))
     self.assertEqual(output, -1.0)
+
+  def test_gives_up_as_soon_as_the_car_speeds_up(self):
+    policy = ToyotaSoftStop()
+    for _ in range(100):
+      output = policy.update(-1.0, -1.0, state(0.4))
+    self.assertGreater(output, -0.6)
+    self.assertEqual(policy.update(-1.0, -1.0, state(0.55)), -1.0)
+    self.assertEqual(policy.update(-1.0, -1.0, state(0.3)), -1.0)
 
   def test_standstill_builds_a_firm_hold(self):
     policy = ToyotaSoftStop()
