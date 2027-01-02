@@ -4,6 +4,7 @@ import pytest
 
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.starpilot.traffic_lights.geometry import Light
+from openpilot.starpilot.traffic_lights.sizes import Shape
 from openpilot.starpilot.ui.simplified_scene import GONE, Pace, Signals, SignMarker, StopNotices, Theme, VehicleTracker, light_ahead
 
 DT = .05
@@ -177,8 +178,8 @@ def test_vehicle_grows_to_its_measured_size():
   tracker = VehicleTracker()
   drive(tracker, 20, lambda i: [(7, 20., 3.5, 0.)])
   car = tracker.tracks[7]
-  tracker.resize({7: (2.5, 3.6), 99: (1., 1.)}, DT)
+  tracker.reshape({7: Shape(2.5, 3.6), 99: Shape(1., 1.)}, DT)
   assert 1.5 < car.height < 2.
   for _ in range(100):
-    tracker.resize({7: (2.5, 3.6)}, DT)
+    tracker.reshape({7: Shape(2.5, 3.6)}, DT)
   assert (car.width, car.height) == pytest.approx((2.5, 3.6), abs=.01)

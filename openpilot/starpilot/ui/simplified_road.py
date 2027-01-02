@@ -30,16 +30,16 @@ RADAR_MAX_AGE_NS = 300_000_000
 SIGN_MAX_AGE_NS = 1_500_000_000
 CLEAR_SIGN = .82
 DRAW_DISTANCE = 110.0  # m
+ROAD_START = -10.0  # m, below the lower edge of the view
 
-# Viewpoint above and behind the car. Lengths are in meters, FOCAL and CENTER_Y in screen heights.
-EYE_BACK, EYE_UP, EYE_PITCH = 11.5, 5.0, math.radians(15.5)
-FOCAL, CENTER_Y = 1.20, .49
-# The screen is small, so the view is not to scale: the distance is squeezed and far objects are drawn larger.
-MAX_DRAWN_WIDTH = 3.2  # m, so an enlarged vehicle still fits its lane
+# Seen from far behind through a long lens, so distant vehicles stay large on the small screen while lanes and vehicles keep
+# their true proportions. Lengths are in meters, FOCAL and CENTER_Y in screen heights.
+EYE_BACK, EYE_UP, EYE_PITCH = 26.0, 7.4, math.radians(11.6)
+FOCAL, CENTER_Y = 2.8, .53
+# The distance ahead is squeezed so the whole road fits. Nearby distances are true.
+SQUEEZE = 42.0  # m, the drawn length of an endless road
 FLATTEN = .5  # vehicles are low slabs, so the road and the traffic behind them stay visible
 TALL, TALL_LENGTH = 2.5, 9.0  # m, trucks and buses are longer than they look from behind
-SQUEEZE = 42.0  # m. Nearby distances are true; the whole road ahead fits in this length.
-GROW_FROM, GROW_OVER, GROW_BY = 6.0, 45.0, .75
 FAR_ROW = CENTER_Y + FOCAL * math.tan(math.atan(EYE_UP / (EYE_BACK + SQUEEZE)) - EYE_PITCH)  # where the squeezed road ends, in screen heights
 
 EGO_CENTER = -1.0  # m, the middle of this car relative to its camera
@@ -148,18 +148,15 @@ BLOCK = Mesh(*_block_mesh(), .53, .56)
 DETAIL_DISTANCE = 60.0  # m, farther blocks go without the soft edge
 
 
+SIGNALS_BETWEEN = (.265, .77)  # shares of the view's width
 LAMP_ROWS = ((-.6, RED), (0.0, YELLOW), (.6, GREEN))
-FOG_X = np.concatenate(([-6.0, -4.0, -2.0], np.linspace(SEEN_FROM - 1.5, SEEN_FULL, 24))).astype(np.float32)
+FOG_X = np.concatenate(([ROAD_START, -4.0, -2.0], np.linspace(SEEN_FROM - 1.5, SEEN_FULL, 24))).astype(np.float32)
 FOG_ALPHA = [float(t * t * (3 - 2 * t)) for t in np.clip((SEEN_FULL - (FOG_X[:-1] + FOG_X[1:]) / 2) / (SEEN_FULL + 2.0), 0.0, 1.0)]
 
 
 def squeeze(x):
-  """Where the view draws something x meters ahead."""
+  """How far ahead the view draws something x meters ahead."""
   return np.where(x > 0, SQUEEZE * (1.0 - np.exp(-np.maximum(x, 0.0) / SQUEEZE)), x).astype(np.float32)
-
-
-def growth(x: float) -> float:
-  return 1.0 + GROW_BY * min(1.0, max(0.0, (x - GROW_FROM) / GROW_OVER))
 
 
 class View:
@@ -176,7 +173,7 @@ class View:
 
   def ground(self, x: float, y: float) -> tuple[float, float, float]:
     """Screen position of one road point and the size of a meter there."""
-    screen, depth = self.project(squeeze(np.array([x], dtype=np.float32)), np.array([y], dtype=np.float32))
+    screen, depth = self.project(squeeze(np.array([x], dtype=np.float32)), y)
     return float(screen[0, 0]), float(screen[0, 1]), self.focal / max(float(depth[0]), .1)
 
   def project(self, x: np.ndarray, y, z=0.0) -> tuple[np.ndarray, np.ndarray]:
@@ -240,7 +237,7 @@ def ribbon(left: np.ndarray, right: np.ndarray, color: rl.Color) -> None:
 
 class Line:
   """One model polyline, sampled at the distances the view draws."""
-  GRID = np.concatenate((np.arange(-6., 12., 1.), np.arange(12., 40., 2.), np.arange(40., DRAW_DISTANCE + 1, 5.))).astype(np.float32)
+  GRID = np.concatenate((np.arange(ROAD_START, 12., 1.), np.arange(12., 40., 2.), np.arange(40., DRAW_DISTANCE + 1, 5.))).astype(np.float32)
 
   def __init__(self, line):
     x, y = np.array(line.x, dtype=np.float32), np.array(line.y, dtype=np.float32)
@@ -347,7 +344,7 @@ class SimplifiedRoad:
     if points is not None or new_model and lead is not None and not self.tracker.tracks:
       self.tracker.observe(points or [], lead, v_ego, now)
     status = self._status_source(now_ns) or RoadStatus()
-    self.tracker.resize(status.sizes, dt)
+    self.tracker.reshape(status.shapes, dt)
     vehicles = self.tracker.step(v_ego, dt, now)
     for vehicle in vehicles:
       vehicle.lead = False
@@ -447,9 +444,11 @@ class SimplifiedRoad:
     self._draw_sign(view, scene, dark)
     blocks = []
     for vehicle in vehicles:
-      center, heading = vehicle.x + VEHICLE_LENGTH / 2, 0.0
+      heading = 0.0
       if scene is not None:
-        heading = math.atan2(scene.path.at(center + 3) - scene.path.at(center - 3), 6.0)
+        back, front = vehicle.x, vehicle.x + 2 * VEHICLE_LENGTH
+        drift = vehicle.y - scene.path.at(back)  # follow the lane the vehicle is in
+        heading = math.atan2(scene.path.at(front) + drift - vehicle.y, float(squeeze(front) - squeeze(back)))
       far = min(1.0, max(0.0, (DRAW_DISTANCE + 10 - vehicle.x) / 30))
       blocks.append((vehicle.x, vehicle.y, heading, "lead" if vehicle.lead else "car", vehicle.alpha * far, vehicle.width, vehicle.height))
     self._draw_blocks(view, blocks, dark)
@@ -479,7 +478,7 @@ class SimplifiedRoad:
       bounds.append(line.y if line is not None else path + side * LANE_HALF_WIDTH)
     items = [(grid, bounds[0], bounds[1], mix("road", dark))]
     starts = np.arange(-self._traveled % TICK_SPACING - TICK_SPACING, 70.0, TICK_SPACING)
-    ticks = np.stack((np.maximum(starts, -6.0), np.maximum(starts + TICK_SPACING / 2, -5.9)), axis=1).astype(np.float32)
+    ticks = np.stack((np.maximum(starts, ROAD_START), np.maximum(starts + TICK_SPACING / 2, ROAD_START + .1)), axis=1).astype(np.float32)
     sides = [np.interp(ticks, grid, side).astype(np.float32) for side in bounds]
     for i, x in enumerate(ticks):
       items.append((x, sides[0][i], sides[1][i], mix("tick", dark, 1.0 - max(0.0, float(x[0])) / 75)))
@@ -533,11 +532,10 @@ class SimplifiedRoad:
     if not vehicles:
       return
     place = np.array([(*v[:3], v[5], v[6]) for v in vehicles], dtype=np.float32)
-    grow = np.array([[growth(v[0] + VEHICLE_LENGTH / 2)] for v in vehicles], dtype=np.float32)
-    width, height = np.minimum(place[:, 3:4] * grow, MAX_DRAWN_WIDTH), FLATTEN * place[:, 4:5] * grow
+    width, height = place[:, 3:4], FLATTEN * place[:, 4:5]
     real = np.where(place[:, 4:5] > TALL, TALL_LENGTH, VEHICLE_LENGTH)
     rear = squeeze(place[:, :1])
-    length = np.maximum(squeeze(place[:, :1] + real) - rear, .62 * real) * np.sqrt(grow)
+    length = np.maximum(squeeze(place[:, :1] + real) - rear, .55 * real)
     c, s = np.cos(place[:, 2:3]), np.sin(place[:, 2:3])
     bx, by = BLOCK.points[:, 0] * length, BLOCK.points[:, 1] * width
     x, y = rear + length / 2 + bx * c - by * s, place[:, 1:2] + bx * s + by * c
@@ -639,20 +637,23 @@ class SimplifiedRoad:
     alpha = max(head.alpha for head in shown)
     near = min(shown, key=lambda head: head.x)
     _, ground, meter = view.ground(near.x, near.y)
-    tall = min(max(3.8 * meter, .115 * view.height), .19 * view.height)
+    tall = min(max(2.3 * meter, .115 * view.height), .19 * view.height)
     wide = .42 * tall
-    top = max(ground - max(.55 * tall, 2.6 * meter) - tall, view.y + .165 * view.height)
-    heads = sorted(((view.ground(near.x, head.y)[0], head) for head in shown), key=lambda item: item[0])
+    top = max(ground - max(.55 * tall, 1.6 * meter) - tall, view.y + .165 * view.height)
+    # The speed and the limit sign own the upper corners. A light that far to the side is not for this road anyway.
+    low, high = view.x + SIGNALS_BETWEEN[0] * view.width, view.x + SIGNALS_BETWEEN[1] * view.width
+    heads = sorted(((x, head) for head in shown if low < (x := view.ground(near.x, head.y)[0]) < high), key=lambda item: item[0])
+    if not heads:
+      return
     xs = [x for x, _ in heads]
     for _ in range(3):  # keep neighboring lights apart
       for i in range(len(xs) - 1):
         gap = 1.25 * wide - (xs[i + 1] - xs[i])
         if gap > 0:
           xs[i], xs[i + 1] = xs[i] - gap / 2, xs[i + 1] + gap / 2
-    edge = view.width * .06
-    xs = [min(max(x, view.x + edge), view.x + view.width - edge) for x in xs]
+    xs = [min(max(x, low), high) for x in xs]
     pole, arm = mix("pole", dark, alpha), max(5.0, .055 * tall)
-    post = min(max(xs[-1] + 1.3 * wide, view.ground(near.x, near.path_y + 6.5)[0]), view.x + view.width - .5 * edge)
+    post = min(max(xs[-1] + 1.3 * wide, view.ground(near.x, near.path_y + 6.5)[0]), high + .03 * view.width)
     rl.draw_rectangle_rec(rl.Rectangle(xs[0], top + .18 * tall, post - xs[0], arm), pole)
     rl.draw_rectangle_rec(rl.Rectangle(post - arm / 2, top + .18 * tall, 1.25 * arm, max(0.0, ground - top - .18 * tall)), pole)
     for x, (_, head) in zip(xs, heads, strict=True):
@@ -677,8 +678,8 @@ class SimplifiedRoad:
       return
     beside = scene.path.at(sign.x) + LANE_HALF_WIDTH + 1.0 if scene is not None else LANE_HALF_WIDTH + 1.0
     x, ground, meter = view.ground(sign.x, max(sign.y, beside))
-    radius = min(max(.95 * meter, .05 * view.height), .10 * view.height)
-    y = max(ground - max(2.4 * radius, 2.1 * meter), view.y + .165 * view.height + radius)
+    radius = min(max(.62 * meter, .05 * view.height), .10 * view.height)
+    y = max(ground - max(2.4 * radius, 1.3 * meter), view.y + .165 * view.height + radius)
     x = min(x, view.x + view.width - 1.5 * radius)
     width = max(5.0, .12 * radius)
     rl.draw_rectangle_rec(rl.Rectangle(x - width / 2, y, width, max(0.0, ground - y)), mix("pole", dark, sign.alpha))

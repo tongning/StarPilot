@@ -96,7 +96,7 @@ class RoadFinder:
         x, y = (width - w) // 2 & ~1, int(min(max(directions.row(0.0) - .52 * h, 0), height - h)) & ~1
         self._look(self.detector.vehicles, lambda boxes, later: self.sizes.observe(boxes, points, directions, (x, y, x + w, y + h), later),
                    luma, chroma, x, y, w, h)
-    return RoadStatus(self.approach.update(next_lights(self.tracker.lights(), directions), v_ego, dt, now), self.sizes.sizes())
+    return RoadStatus(self.approach.update(next_lights(self.tracker.lights(), directions), v_ego, dt, now), self.sizes.shapes())
 
 
 def _frame(client):

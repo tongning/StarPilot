@@ -28,8 +28,18 @@ def test_distance_is_squeezed_in_order_and_far_cars_stay_readable():
   placed = simplified.squeeze(x)
   assert (np.diff(placed) > 0).all() and placed[0] == -3. and placed[2] == pytest.approx(5., abs=.5) and placed[-1] < 42.
   view = simplified.View(RECT)
-  width = lambda distance: 1.85 * simplified.growth(distance) * view.ground(distance, 0.)[2]  # noqa: E731
-  assert width(20.) > 75 and width(50.) > 70 and width(8.) > width(20.) > width(50.)
+  width = lambda distance: 1.85 * view.ground(distance, 0.)[2]  # noqa: E731
+  assert width(20.) > 120 and width(50.) > 95 and width(8.) > width(20.) > width(50.)
+
+
+@pytest.mark.parametrize('distance', (10., 30., 60., 100.))
+def test_a_centered_car_stays_inside_its_drawn_lane(distance):
+  view = simplified.View(RECT)
+  for lane in (-3.6, 0., 3.6):
+    left, middle, right = (view.ground(distance, lane + side)[0] for side in (-1.8, 0., 1.8))
+    half = 1.85 / 2 * view.ground(distance, lane)[2]
+    assert middle - half > left and middle + half < right
+    assert middle - left == pytest.approx(right - middle, rel=.01)
 
 
 def test_own_car_and_road_are_inside_the_view():

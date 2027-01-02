@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.starpilot.traffic_lights.detector import INPUT_HEIGHT, INPUT_WIDTH, crop_for
 from openpilot.starpilot.traffic_lights.geometry import Approach, Light, PixelDirections, next_lights
-from openpilot.starpilot.traffic_lights.sizes import VehicleSizes
+from openpilot.starpilot.traffic_lights.sizes import Shape, VehicleSizes
 from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW, Spot, find_spots
 from openpilot.starpilot.traffic_lights.status import MAX_AGE_NS, RoadStatus, read_status, write_status
 from openpilot.starpilot.traffic_lights.tracker import LOST_S, SpotTracker
@@ -164,14 +164,14 @@ def test_crop_holds_the_first_spot_and_stays_inside():
 def test_status_round_trip_and_rejection(tmp_path):
   path = tmp_path / "lights.json"
   assert read_status(path, 10) is None
-  write_status(path, 1000, RoadStatus([Light(4, GREEN, -.05, 61.24, 5.2)], {7: (1.852, 1.5)}))
-  assert read_status(path, 2000) == RoadStatus([Light(4, GREEN, -.05, 61.2, 5.2)], {7: (1.85, 1.5)})
+  write_status(path, 1000, RoadStatus([Light(4, GREEN, -.05, 61.24, 5.2)], {7: Shape(1.852, 1.5)}))
+  assert read_status(path, 2000) == RoadStatus([Light(4, GREEN, -.05, 61.2, 5.2)], {7: Shape(1.85, 1.5)})
   assert read_status(path, 1000 + MAX_AGE_NS) is None and read_status(path, 10) is None
-  for bad in ("", "[]", '{"version":1,"stamp":1,"lights":[],"sizes":[]}', '{"version":2,"stamp":1,"lights":[[1]],"sizes":[]}',
-              json.dumps({"version": 2, "stamp": 1}), "x" * 5000):
+  for bad in ("", "[]", '{"version":1,"stamp":1,"lights":[],"shapes":[]}', '{"version":3,"stamp":1,"lights":[[1]],"shapes":[]}',
+              json.dumps({"version": 3, "stamp": 1}), "x" * 5000):
     path.write_text(bad)
     assert read_status(path, 2) is None
-  path.write_text('{"version":2,"stamp":1,"lights":[[1,"purple",0,10,5],[2,"red",0,-4,5]],"sizes":[[3,99,2]]}')
+  path.write_text('{"version":3,"stamp":1,"lights":[[1,"purple",0,10,5],[2,"red",0,-4,5]],"shapes":[[3,99,2]]}')
   assert read_status(path, 2) == RoadStatus()
 
 
@@ -195,28 +195,37 @@ def measure(*boxes, points, looks=3):
 
 def test_vehicle_size_from_camera_and_radar():
   points = [(1, 40., 0.), (2, 41., .3), (3, 30., 3.4)]
-  sizes = measure(box("truck", 40., 0., 2.5, 3.5), points=points).sizes()
-  assert sizes[1] == pytest.approx((2.5, 3.5), abs=.05) and sizes[2] == sizes[1] and 3 not in sizes
+  sizes = measure(box("truck", 40., 0., 2.5, 3.5), points=points).shapes()
+  assert (sizes[1].width, sizes[1].height) == pytest.approx((2.5, 3.5), abs=.05) and sizes[2].height == sizes[1].height and 3 not in sizes
+
+
+def test_visible_side_of_a_vehicle_in_the_next_lane_does_not_widen_it():
+  # Box of a 1.8 m wide car whose rear middle is 3.4 m right: the near side shows all the way to its front.
+  rear, front = 2648. / 30., 2648. / 34.5
+  left, bottom = WIDTH / 2 + front * 2.5, HEIGHT / 2 + rear * 1.22
+  seen = ("car", left, bottom - rear * 1.5, WIDTH / 2 + rear * 4.3, bottom)
+  shape = measure(seen, points=[(1, 30., 2.7)]).shapes()[1]
+  assert shape.width == pytest.approx(1.8, abs=.15)
 
 
 def test_size_needs_two_looks_and_a_believable_height():
   points = [(1, 40., 0.)]
-  assert not measure(box("car", 40., 0., 1.8, 1.5), points=points, looks=1).sizes()
+  assert not measure(box("car", 40., 0., 1.8, 1.5), points=points, looks=1).shapes()
   night = measure(box("car", 40., 0., 1.7, .6), points=points)
-  assert not night.sizes()
+  assert not night.shapes()
 
 
 def test_hidden_cut_off_and_wrong_distance_vehicles_are_not_measured():
   points = [(1, 40., 0.), (2, 20., .8)]
-  assert 1 not in measure(box("car", 40., 0., 1.8, 1.5), box("car", 20., .8, 1.8, 1.5), points=points).sizes()
-  assert not measure(("car", 0., 500., 300., 800.), points=[(1, 12., -4.)]).sizes()
-  assert not measure(box("car", 40., 0., 1.8, 1.5), points=[(1, 80., 0.)]).sizes()
+  assert 1 not in measure(box("car", 40., 0., 1.8, 1.5), box("car", 20., .8, 1.8, 1.5), points=points).shapes()
+  assert not measure(("car", 0., 500., 300., 800.), points=[(1, 12., -4.)]).shapes()
+  assert not measure(box("car", 40., 0., 1.8, 1.5), points=[(1, 80., 0.)]).shapes()
 
 
 def test_sizes_are_wanted_until_known_and_forgotten_with_the_track():
   points = [(1, 40., 0.)]
   sizes = measure(box("motorcycle", 40., 0., .8, 1.5), points=points)
-  assert sizes.sizes() == {1: (.9, 1.5)} and not sizes.wanted(points) and sizes.wanted([(9, 40., 0.)]) and not sizes.wanted([(9, 5., 0.)])
+  assert sizes.shapes() == {1: Shape(.9, 1.5)} and not sizes.wanted(points) and sizes.wanted([(9, 40., 0.)]) and not sizes.wanted([(9, 5., 0.)])
   sizes.refresh([], 20.)
   assert not sizes.known
 

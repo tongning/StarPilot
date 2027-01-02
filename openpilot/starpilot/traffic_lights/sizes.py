@@ -18,6 +18,12 @@ LOOKS = 7
 FORGET_S = 2.0
 
 
+@dataclass(frozen=True)
+class Shape:
+  width: float = STANDARD[0]
+  height: float = STANDARD[1]
+
+
 @dataclass
 class Measured:
   seen: float
@@ -57,7 +63,9 @@ class VehicleSizes:
       _, _, x, y = min(near, key=lambda item: abs(item[2] - on_road))
       if not .65 < on_road / x < 1.5:
         continue
-      width = (x2 - x1) * x / directions.focal - LENGTH * abs(math.tan(bearing)) * x / (x + LENGTH)
+      # The near side of a vehicle in another lane also shows, which widens its box toward the middle of the picture.
+      flank = LENGTH * max(0.0, abs(x * math.tan(bearing)) - STANDARD[0] / 2) / (x + LENGTH)
+      width = (x2 - x1) * x / directions.focal - flank
       height = (y2 - y1) * x / directions.focal
       # One vehicle often returns several radar points. All of them get its size.
       for _, key, px, py in near:
@@ -82,14 +90,14 @@ class VehicleSizes:
           return True
     return False
 
-  def sizes(self) -> dict[int, tuple[float, float]]:
-    """(width, height) for every radar track with a trustworthy measurement."""
+  def shapes(self) -> dict[int, Shape]:
+    """Every radar track with a trustworthy measurement."""
     result = {}
     for key, entry in self.known.items():
       if entry.motorcycle >= 2:
-        result[key] = MOTORCYCLE
+        result[key] = Shape(*MOTORCYCLE)
       elif len(entry.heights) >= 2:
         width, height = median(entry.widths), median(entry.heights)
         if width >= SMALLEST[0] - .15 and height >= SMALLEST[1] - .08:
-          result[key] = (min(max(width, SMALLEST[0]), LARGEST[0]), min(max(height, SMALLEST[1]), LARGEST[1]))
+          result[key] = Shape(min(max(width, SMALLEST[0]), LARGEST[0]), min(max(height, SMALLEST[1]), LARGEST[1]))
     return result
