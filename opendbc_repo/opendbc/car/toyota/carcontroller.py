@@ -13,7 +13,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota import (dom_defaults, prius_longitudinal, rav4h_filter, pedal, eps8_sdsu, legacy_sdsu,
                                 advert_filter, legacy_stop_timer, legacy_advert_filter)
-from opendbc.car.toyota import pedal_composite, camera_2aa_filter, prius_sdsu, prius_advert_filter, radar_filter, corolla_launch
+from opendbc.car.toyota import pedal_composite, camera_2aa_filter, prius_sdsu, prius_advert_filter, radar_filter, corolla_launch, camry_launch
 from opendbc.car.toyota.corolla_launch import (COROLLA_FLAT_HOLD_ACCEL, COROLLA_FLAT_HOLD_PITCH, COROLLA_FLAT_HOLD_SETTLE_FRAMES,
                                                 COROLLA_LAUNCH_STEP_ACCEL)
 from opendbc.car.toyota.door_locks import DoorLocks
@@ -121,6 +121,7 @@ class CarController(CarControllerBase):
     self.accel = 0
     self.prev_accel = 0
     self.corolla_launch = corolla_launch.enabled(CP)
+    self.camry_launch = camry_launch.enabled(CP)
     self.flat_hold_frames = 0
     self.flat_hold_blocked = False
     # *** end long control state ***
@@ -419,7 +420,9 @@ class CarController(CarControllerBase):
         pcm_accel_cmd = actuators.accel if filter_allowed else 0.
         if (bypass_long or self.prius_longitudinal or rav4h_long or advert_long) and not long_active:
           pcm_accel_cmd = 0.
-        standstill_launch = (self.corolla_launch and long_active and CS.out.standstill and not stopping and actuators.accel > 0 and
+        # Without a pitch reading, keep the gradual release.
+        camry_level = self.camry_launch and len(CC.orientationNED) == 3 and self.pitch.x <= camry_launch.MAX_UPHILL_PITCH
+        standstill_launch = ((self.corolla_launch or camry_level) and long_active and CS.out.standstill and not stopping and actuators.accel > 0 and
                              not (bypass_long or self.prius_longitudinal or rav4h_long or advert_long or pedal_owner))
         if standstill_launch:
           self.prev_accel = max(self.prev_accel, min(actuators.accel, COROLLA_LAUNCH_STEP_ACCEL))

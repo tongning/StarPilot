@@ -333,6 +333,22 @@ def test_gas_corolla_keeps_departure_floor_without_maximum_pulse(hybrid):
   assert LeadTakeoff().step(True, selected, .2, False) == (3.5 if hybrid else .25, False)
 
 
+@pytest.mark.parametrize('hybrid', [False, True])
+def test_camry_hybrid_tss2_departs_without_maximum_pulse(hybrid):
+  from opendbc.car.toyota.interface import CarInterface
+  from opendbc.car.toyota.values import CAR, ToyotaFlags
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame as NativeFrame
+  cp = CarInterface.get_non_essential_params(CAR.TOYOTA_CAMRY_TSS2)
+  cp.openpilotLongitudinalControl = True
+  cp.flags = int(cp.flags) | int(ToyotaFlags.HYBRID) if hybrid else int(cp.flags) & ~int(ToyotaFlags.HYBRID)
+  sm = NativeFrame()
+  sm.recv_time = dict.fromkeys(sm, (NOW-5_000_000)/1e9)
+  sm['carState'].vEgo, sm['carState'].standstill = 0., True
+  observed = project(sm, cp, stop_plan=StopPlan(model_ns=NOW-5_000_000, takeoff_light_observed=True),
+                     now_ns=NOW, drive_id=DRIVE, acceleration_max=3.5, mpc_accel=0., follow_seconds=1.45)
+  assert observed is not None and observed.maximum_breakaway is not hybrid
+
+
 @pytest.mark.parametrize('hdaii', [False, True])
 def test_palisade_close_lead_departure(hdaii):
   from opendbc.car.hyundai.tests.test_palisade_2023 import params
