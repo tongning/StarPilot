@@ -8,7 +8,10 @@ from openpilot.selfdrive.ui.onroad import augmented_road_view as road_view
 from openpilot.starpilot.ui import simplified_road as simplified
 from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice
 from openpilot.starpilot.ui.camera_selection import selected_camera_stream
+from openpilot.starpilot.ui.onroad import FULL_CONTROL, STEERING_ONLY, simplified_edge_color
+from openpilot.starpilot.ui.onroad_state import AlertSize, OnroadAlert, OnroadState
 from openpilot.starpilot.ui.raylib import rl
+from openpilot.starpilot.ui.status_edge import COLORS
 
 RECT = rl.Rectangle(30, 30, 2100, 1020)
 
@@ -76,3 +79,29 @@ def test_view_choice_and_fallback_to_the_camera(monkeypatch, failing):
 def test_small_screen_shows_the_standard_camera():
   assert selected_camera_stream(CameraViewChoice.SIMPLIFIED, reverse_driver=False, current='wide', available={'narrow', 'wide'},
                                 experimental=True, speed=0., narrow='narrow', wide='wide', driver='driver') == 'narrow'
+
+
+def rgb(color):
+  return color.r, color.g, color.b
+
+
+def test_path_is_red_when_slowing_green_when_speeding_up_and_blue_otherwise():
+  steps = simplified.PACE_STEPS
+  slow, steady, fast = (rgb(simplified._path_color(pace, 0, 255)) for pace in (-steps, 0, steps))
+  assert slow[0] > 200 > slow[1] and steady[2] > 200 > steady[0] and fast[1] > 200 > fast[2]
+
+
+@pytest.mark.parametrize('changes,expected', (
+  ({'lateral_active': True}, STEERING_ONLY),
+  ({'lateral_active': True, 'longitudinal_active': True}, FULL_CONTROL),
+  ({'lateral_active': True, 'longitudinal_active': True, 'e2e_slowdown': 'Stopping'}, FULL_CONTROL),
+  ({'lateral_active': True, 'longitudinal_active': True, 'longitudinal_overridden': True}, STEERING_ONLY),
+  ({}, (18, 40, 57)),
+  ({'lateral_active': True, 'longitudinal_active': True, 'alert': OnroadAlert(size=AlertSize.MID, text1='Lane change')}, FULL_CONTROL),
+  ({'lateral_active': True, 'longitudinal_active': True, 'alert': OnroadAlert(size=AlertSize.FULL, critical=True)}, (18, 40, 57)),
+))
+def test_border_shows_who_is_driving(changes, expected):
+  color = simplified_edge_color(OnroadState(engaged=True, camera_available=True, speed_mps=10., cruise_kph=50., speed_limit=None, **changes))
+  assert rgb(color) == expected
+  if expected in (STEERING_ONLY, FULL_CONTROL):
+    assert expected not in COLORS  # the border animates only its own colors, so this one stays solid

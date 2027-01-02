@@ -19,8 +19,8 @@ from openpilot.starpilot.ui.raylib import draw_triangle_strip, rl
 from openpilot.starpilot.traffic_lights.geometry import PixelDirections
 from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW
 from openpilot.starpilot.traffic_lights.status import read_lights, status_path
-from openpilot.starpilot.ui.simplified_scene import (Signals, SignMarker, StopNotice, StopNotices, Theme, VEHICLE_LENGTH, Vehicle,
-                                                     VehicleTracker, light_ahead)
+from openpilot.starpilot.ui.simplified_scene import (Pace, Signals, SignMarker, StopNotice, StopNotices, Theme, VEHICLE_LENGTH,
+                                                     Vehicle, VehicleTracker, light_ahead)
 from openpilot.starpilot.speed_limits.vision.stop_observation import ROAD_FOCAL_PX, STOP_SIGN_HEIGHT_M
 from openpilot.system.ui.lib.application import FONT_SCALE, FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -75,6 +75,9 @@ COLORS = {
   "unlit": ((62, 66, 74), (66, 71, 80)),
   "blind": ((219, 41, 56), (219, 41, 56)),
 }
+# Path color by what the plan wants, from strong slowing to strong speeding up. The middle is the normal blue.
+PACE_COLORS = ((-1.0, (238, 52, 48)), (-.55, (255, 140, 30)), (-.16, (255, 204, 66)), (-.10, None), (0.0, None), (.55, (30, 200, 110)), (1.0, (22, 224, 92)))
+PACE_STEPS = 24
 LIGHT_COLORS = {RED: (255, 48, 52), YELLOW: (255, 190, 32), GREEN: (36, 226, 124)}
 LAMP_ON, LAMP_OFF = (255, 34, 34), (128, 30, 34)
 
@@ -170,6 +173,13 @@ def mix(name: str, dark: float, alpha: float = 1.0, shade: float = 1.0) -> rl.Co
   return _color(name, round(dark * 50), 5 * round(51 * min(1.0, max(0.0, alpha))), shade)
 
 
+@lru_cache(maxsize=2048)
+def _path_color(pace: int, dark: int, alpha: int) -> rl.Color:
+  steady = tuple(a + (b - a) * dark / 50 for a, b in zip(*COLORS["path"], strict=True))
+  stops = [(at, color or steady) for at, color in PACE_COLORS]
+  return rl.Color(*(int(np.interp(pace / PACE_STEPS, [at for at, _ in stops], [color[i] for _, color in stops])) for i in range(3)), alpha)
+
+
 @lru_cache(maxsize=256)
 def _lamp(on: bool, alpha: int) -> rl.Color:
   return rl.Color(*(LAMP_ON if on else LAMP_OFF), alpha)
@@ -237,7 +247,7 @@ class SimplifiedRoad:
     self._tracks_source, self._clock = tracks_source, clock
     self._lights_path = status_path()
     self._lights_source = lights_source or (lambda now_ns: read_lights(self._lights_path, now_ns))
-    self.signals, self.sign = Signals(), SignMarker()
+    self.signals, self.sign, self.pace = Signals(), SignMarker(), Pace()
     self._directions: tuple | None = None
     self.tracker, self.theme, self.notices = VehicleTracker(), Theme(), StopNotices()
     self.stop_point = StopPoint()
@@ -288,6 +298,7 @@ class SimplifiedRoad:
       self._notice, self._notice_alpha = None, 0.0
       self.signals.reset()
       self.sign.reset()
+      self.pace.reset()
     car = self._fresh(sm, "carState", now_ns)
     v_ego = max(0.0, float(car.vEgo)) if car is not None and math.isfinite(car.vEgo) else 0.0
     self._traveled = (self._traveled + v_ego * dt) % (TICK_SPACING * 2)
@@ -319,11 +330,13 @@ class SimplifiedRoad:
     lateral = markers is not None and markers.lateral_active or control is not None and control.latActive
     self._active.update(float(lateral or long_active or ui_state.status == UIStatus.ENGAGED))
 
+    speed_plan = self._fresh(sm, "longitudinalPlan", now_ns)
+    self.pace.update(float(speed_plan.aTarget) if speed_plan is not None and long_active and v_ego > .1 else None, dt)
+
     planned = path_end = None
     if model is not None and self.scene is not None and self.scene.valid:
       visible = self.stop_point.update(model, new_model, v_ego, [v.x for v in followed])
-      plan = self._fresh(sm, "longitudinalPlan", now_ns)
-      following = plan is not None and str(plan.longitudinalPlanSource).startswith("lead")
+      following = speed_plan is not None and str(speed_plan.longitudinalPlanSource).startswith("lead")
       planned = self.stop_point.d if visible and not following else None
       path_end = self.scene.path.end
     sign_ns = markers.stop_sign_ns if markers is not None else 0
@@ -459,10 +472,13 @@ class SimplifiedRoad:
     y = np.interp(x, Line.GRID, scene.path.y).astype(np.float32)
     screen = view.points(np.concatenate((x, x)), np.concatenate((y - PATH_HALF_WIDTH, y + PATH_HALF_WIDTH)))
     left, right = screen[:len(x)], screen[len(x):]
-    for name, alpha in (("idle", .45 * (1 - active)), ("path", .95 * active)):
+    pace, shade = round(PACE_STEPS * self.pace.value), round(50 * dark)
+    for idle, alpha in ((True, .45 * (1 - active)), (False, .95 * active)):
       if alpha > .01:
         for i in range(PATH_BANDS):
-          ribbon(left[2 * i:2 * i + 3], right[2 * i:2 * i + 3], mix(name, dark, alpha * (1.0 - .4 * i / PATH_BANDS)))
+          strength = alpha * (1.0 - .4 * i / PATH_BANDS)
+          color = mix("idle", dark, strength) if idle else _path_color(pace, shade, 5 * round(51 * strength))
+          ribbon(left[2 * i:2 * i + 3], right[2 * i:2 * i + 3], color)
 
   def _draw_unknown(self, view: View, scene: Scene | None, dark: float, blind_sides: tuple[bool, bool]) -> None:
     """Fog the space beside and behind the car, where nothing can see. A reported blind spot is shown in red."""

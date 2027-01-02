@@ -131,6 +131,23 @@ def displayed_edge_color(state: OnroadState) -> rl.Color:
                            initial_steering=state.initial_aol_handoff and handoff_visible)
 
 
+# Border of the simplified driving view: one plain color for who is driving.
+STEERING_ONLY = (92, 190, 255)
+FULL_CONTROL = (36, 196, 94)
+
+
+def simplified_edge_color(state: OnroadState) -> rl.Color:
+  """Light blue while StarPilot only steers, green while it also controls speed. Warnings and other states keep their usual color."""
+  if state.alert.critical or state.alert.size == AlertSize.FULL:
+    return displayed_edge_color(state)
+  lateral = state.lateral_active and state.aol_latched is not False
+  if lateral and (state.longitudinal_active and not state.longitudinal_overridden or state.stock_cruise_active):
+    return rl.Color(*FULL_CONTROL, 255)
+  if lateral:
+    return rl.Color(*STEERING_ONLY, 255)
+  return axis_status_color(state)
+
+
 def compact_edge_state(state: OnroadState) -> OnroadState:
   """Keep transient profile notices from resetting the native C4 border."""
   alert = state.alert
@@ -502,9 +519,9 @@ class OnroadView:
     if dock := getattr(self, 'dock', None):
       dock.update(state, edge, time.monotonic())
     rl.draw_rectangle_rec(road, color)
+    simplified = False
     clip.begin_scissor_mode(stroke, stroke, int(road.width), int(road.height))
     try:
-      simplified = False
       if self.camera_layer is not None and state.camera_available:
         simplified = self.camera_layer(road, state) is True
       elif self.background_layer is not None:
@@ -600,7 +617,9 @@ class OnroadView:
                       curve_color)
     self._traffic_badge(state, 56 + 45 * int(label is not None))
     curvature = active_curve_curvature(state)
-    if curvature is None and not state.alert.critical and state.alert.size == AlertSize.NONE and not state.customization.get("disableBorderAnimations"):
+    if simplified:
+      edge, curvature = simplified_edge_color(state), None
+    elif curvature is None and not state.alert.critical and state.alert.size == AlertSize.NONE and not state.customization.get("disableBorderAnimations"):
       render_glow(road, state, border_width=stroke, time_s=state.observed_ns / 1e9 if state.observed_ns else rl.get_time(),
                   phase=getattr(self, "_curve_glow_phase", None))
     rl.draw_rectangle_lines_ex(frame, stroke, rl.BLACK)

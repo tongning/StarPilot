@@ -224,6 +224,27 @@ class SignMarker:
       self.x = None
 
 
+class Pace:
+  """How strongly the plan speeds up (to 1) or slows down (to -1), eased so the path color never flickers."""
+  STEADY = 0.12  # m/s^2, normal speed holding
+  SPEED_UP, SLOW_DOWN = 0.9, 1.3  # m/s^2 for the full color
+  EASE_S = 0.45
+
+  def __init__(self):
+    self.value = 0.0
+
+  def reset(self):
+    self.value = 0.0
+
+  def update(self, target: float | None, dt: float) -> float:
+    wanted = 0.0
+    if target is not None and math.isfinite(target) and abs(target) > self.STEADY:
+      limit = self.SPEED_UP if target > 0 else self.SLOW_DOWN
+      wanted = math.copysign(min(1.0, (abs(target) - self.STEADY) / (limit - self.STEADY)), target)
+    self.value += min(1.0, dt / self.EASE_S) * (wanted - self.value)
+    return self.value
+
+
 @dataclass(frozen=True)
 class StopNotice:
   distance: float  # m from the camera

@@ -4,7 +4,7 @@ import pytest
 
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.starpilot.traffic_lights.geometry import Light
-from openpilot.starpilot.ui.simplified_scene import GONE, Signals, SignMarker, StopNotices, Theme, VehicleTracker, light_ahead
+from openpilot.starpilot.ui.simplified_scene import GONE, Pace, Signals, SignMarker, StopNotices, Theme, VehicleTracker, light_ahead
 
 DT = .05
 
@@ -156,3 +156,18 @@ def test_stop_sign_travels_with_the_road_and_goes_away():
     sign.update(None, 10., DT, now)
     now += DT
   assert sign.x is None and sign.alpha == 0.
+
+
+@pytest.mark.parametrize('target,value', ((None, 0.), (.1, 0.), (-.1, 0.), (2., 1.), (-3., -1.), (math.nan, 0.)))
+def test_pace_settles_on_what_the_plan_wants(target, value):
+  pace = Pace()
+  for _ in range(100):
+    pace.update(target, DT)
+  assert pace.value == pytest.approx(value, abs=.01)
+
+
+def test_pace_ignores_a_flicker():
+  pace = Pace()
+  for _ in range(100):
+    pace.update(-1.3, DT)
+  assert pace.update(1., DT) < -.7
