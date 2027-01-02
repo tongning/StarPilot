@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import math
 
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
+from openpilot.starpilot.traffic_lights.geometry import Light
 
 VEHICLE_LENGTH = 4.7  # m. Radar reports the nearest face, so the drawn center is half a length farther.
 MAX_AHEAD = 120.0  # m
@@ -138,6 +139,89 @@ class Theme:
     target = float(bool(self.dark))
     self.mix += max(-dt / THEME_FADE, min(dt / THEME_FADE, target - self.mix))
     return self.mix
+
+
+@dataclass
+class SignalHead:
+  color: str
+  x: float  # m ahead
+  y: float  # m right
+  alpha: float = 0.0
+  path_y: float = 0.0  # m right, where the planned path is at that distance
+  light: Light | None = None  # None while it fades out
+
+
+class Signals:
+  """Traffic lights from the finder, faded and smoothed for drawing."""
+  def __init__(self):
+    self.heads: dict[int, SignalHead] = {}
+
+  def reset(self):
+    self.heads.clear()
+
+  def update(self, lights: list[Light], path_at, dt: float) -> None:
+    current = {light.key: light for light in lights}
+    for key, light in current.items():
+      x, y = light.distance * math.cos(light.bearing), light.distance * math.sin(light.bearing)
+      head = self.heads.get(key)
+      if head is None:
+        head = self.heads[key] = SignalHead(light.color, x, y)
+      blend = min(1.0, 5 * dt)
+      head.x, head.y, head.color = head.x + blend * (x - head.x), head.y + blend * (y - head.y), light.color
+      head.path_y = path_at(head.x) if path_at is not None else 0.0
+    for key, head in self.heads.items():
+      head.light = current.get(key)
+      head.alpha = min(1.0, head.alpha + dt / FADE_IN) if head.light is not None else max(0.0, head.alpha - dt / FADE_OUT)
+    self.heads = {key: head for key, head in self.heads.items() if head.alpha > 0 or head.light is not None}
+
+  @property
+  def shown(self) -> list[SignalHead]:
+    return [head for head in self.heads.values() if head.alpha > .02]
+
+  def lights(self) -> list[SignalHead]:
+    return [head for head in self.heads.values() if head.light is not None]
+
+
+def light_ahead(heads: list[SignalHead]) -> str | None:
+  """The color facing the planned path, or None when the lights there disagree or none is near it."""
+  if not heads:
+    return None
+  sides = [(abs(head.y - head.path_y), head.color) for head in heads]
+  closest = min(side for side, _ in sides)
+  if closest > 7.0:
+    return None
+  colors = {color for side, color in sides if side < closest + 2.0}
+  return colors.pop() if len(colors) == 1 else None
+
+
+class SignMarker:
+  """One confirmed stop sign, carried along the road until the car reaches it."""
+  MEMORY_S = 12.0
+
+  def __init__(self):
+    self.reset()
+
+  def reset(self):
+    self.x: float | None = None
+    self.y = 0.0
+    self.alpha = 0.0
+    self.seen = -math.inf
+
+  def update(self, position: tuple[float, float] | None, v_ego: float, dt: float, now: float) -> None:
+    if self.x is not None:
+      self.x -= v_ego * dt
+    if position is not None and _finite(*position) and 3.0 < position[0] < MAX_AHEAD:
+      if self.x is None or self.alpha <= 0 or abs(position[0] - self.x) > 25:
+        self.x, self.y = position
+      else:
+        # The same look is reported several times; never push the sign away from the car.
+        blend = min(1.0, 2 * dt)
+        self.x, self.y = self.x + blend * (min(position[0], self.x) - self.x), self.y + blend * (position[1] - self.y)
+      self.seen = now
+    wanted = self.x is not None and self.x > 1.0 and now - self.seen < self.MEMORY_S
+    self.alpha = min(1.0, self.alpha + dt / FADE_IN) if wanted else max(0.0, self.alpha - dt / FADE_OUT)
+    if self.alpha <= 0 and not wanted:
+      self.x = None
 
 
 @dataclass(frozen=True)

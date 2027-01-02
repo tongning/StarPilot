@@ -20,6 +20,15 @@ def test_view_projects_ahead_up_and_right_to_the_right():
   assert points[0, 0] == pytest.approx(RECT.x + RECT.width / 2)
 
 
+def test_distance_is_squeezed_in_order_and_far_cars_stay_readable():
+  x = np.array([-3., 0., 5., 20., 50., 110.], dtype=np.float32)
+  placed = simplified.squeeze(x)
+  assert (np.diff(placed) > 0).all() and placed[0] == -3. and placed[2] == pytest.approx(5., abs=.5) and placed[-1] < 42.
+  view = simplified.View(RECT)
+  width = lambda distance: 1.85 * simplified.growth(distance) * view.ground(distance, 0.)[2]  # noqa: E731
+  assert width(20.) > 75 and width(50.) > 70 and width(8.) > width(20.) > width(50.)
+
+
 def test_own_car_and_road_are_inside_the_view():
   view = simplified.View(RECT)
   points, _ = view.project(simplified.CAR_POINTS[:, 0] + simplified.EGO_CENTER, simplified.CAR_POINTS[:, 1], simplified.CAR_POINTS[:, 2])

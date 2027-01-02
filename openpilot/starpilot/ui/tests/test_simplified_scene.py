@@ -3,7 +3,8 @@ import math
 import pytest
 
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
-from openpilot.starpilot.ui.simplified_scene import GONE, StopNotices, Theme, VehicleTracker
+from openpilot.starpilot.traffic_lights.geometry import Light
+from openpilot.starpilot.ui.simplified_scene import GONE, Signals, SignMarker, StopNotices, Theme, VehicleTracker, light_ahead
 
 DT = .05
 
@@ -121,3 +122,37 @@ def test_no_notice_without_a_stop_or_when_not_controlling_speed():
   assert notice(StopNotices(), path_end=80.) is None
   assert notice(StopNotices(), episode=5, planned=30., path_end=30., active=False) is None
   assert notice(StopNotices(), episode=5) is None
+
+
+def signals(*lights):
+  shown = Signals()
+  for _ in range(10):
+    shown.update([Light(i, color, bearing, 40., 5.4) for i, (color, bearing) in enumerate(lights)], lambda x: 0., DT)
+  return shown
+
+
+def test_signals_fade_in_and_out():
+  shown = signals(('red', 0.))
+  assert shown.shown[0].alpha == 1. and shown.shown[0].x == pytest.approx(40.)
+  for _ in range(20):
+    shown.update([], None, DT)
+  assert not shown.heads
+
+
+@pytest.mark.parametrize('lights,color', (
+  ((('red', 0.), ('red', .08)), 'red'), ((('red', -.2), ('green', .01)), 'green'), ((('red', .0), ('green', .02)), None),
+  ((('red', .3),), None), ((), None)))
+def test_light_for_the_planned_path(lights, color):
+  assert light_ahead(signals(*lights).lights()) == color
+
+
+def test_stop_sign_travels_with_the_road_and_goes_away():
+  sign, now = SignMarker(), 0.
+  while now < .5:
+    sign.update((30., 4.), 10., DT, now)
+    now += DT
+  assert sign.alpha == 1. and sign.x == pytest.approx(25., abs=1.)
+  while now < 4.:
+    sign.update(None, 10., DT, now)
+    now += DT
+  assert sign.x is None and sign.alpha == 0.

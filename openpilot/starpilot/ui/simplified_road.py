@@ -16,18 +16,28 @@ from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.starpilot.ui.path_markers import PathMarkerInput, StopPoint
 from openpilot.starpilot.ui.raylib import draw_triangle_strip, rl
-from openpilot.starpilot.ui.simplified_scene import StopNotice, StopNotices, Theme, VEHICLE_LENGTH, Vehicle, VehicleTracker
+from openpilot.starpilot.traffic_lights.geometry import PixelDirections
+from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW
+from openpilot.starpilot.traffic_lights.status import read_lights, status_path
+from openpilot.starpilot.ui.simplified_scene import (Signals, SignMarker, StopNotice, StopNotices, Theme, VEHICLE_LENGTH, Vehicle,
+                                                     VehicleTracker, light_ahead)
+from openpilot.starpilot.speed_limits.vision.stop_observation import ROAD_FOCAL_PX, STOP_SIGN_HEIGHT_M
 from openpilot.system.ui.lib.application import FONT_SCALE, FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
 MODEL_MAX_AGE_NS = 500_000_000
 RADAR_MAX_AGE_NS = 300_000_000
+SIGN_MAX_AGE_NS = 1_500_000_000
+CLEAR_SIGN = .82
 DRAW_DISTANCE = 110.0  # m
 
 # Viewpoint above and behind the car. Lengths are in meters, FOCAL and CENTER_Y in screen heights.
-EYE_BACK, EYE_UP, EYE_PITCH = 13.0, 7.0, math.radians(18.0)
-FOCAL, CENTER_Y = 1.03, .525
-HORIZON = CENTER_Y - FOCAL * math.tan(EYE_PITCH)
+EYE_BACK, EYE_UP, EYE_PITCH = 11.5, 5.0, math.radians(15.5)
+FOCAL, CENTER_Y = 1.20, .49
+# The screen is small, so the view is not to scale: the distance is squeezed and far objects are drawn larger.
+SQUEEZE = 42.0  # m. Nearby distances are true; the whole road ahead fits in this length.
+GROW_FROM, GROW_OVER, GROW_BY = 6.0, 45.0, .75
+FAR_ROW = CENTER_Y + FOCAL * math.tan(math.atan(EYE_UP / (EYE_BACK + SQUEEZE)) - EYE_PITCH)  # where the squeezed road ends, in screen heights
 
 EGO_CENTER = -1.0  # m, the middle of this car relative to its camera
 EGO_FRONT = 1.6
@@ -60,8 +70,12 @@ COLORS = {
   "shadow": ((60, 68, 80), (0, 0, 0)),
   "stop": ((222, 40, 52), (240, 62, 70)),
   "plan": ((214, 128, 10), (255, 176, 46)),
+  "pole": ((98, 106, 118), (104, 112, 124)),
+  "housing": ((30, 33, 39), (38, 42, 49)),
+  "unlit": ((62, 66, 74), (66, 71, 80)),
   "blind": ((219, 41, 56), (219, 41, 56)),
 }
+LIGHT_COLORS = {RED: (255, 48, 52), YELLOW: (255, 190, 32), GREEN: (36, 226, 124)}
 LAMP_ON, LAMP_OFF = (255, 34, 34), (128, 30, 34)
 
 
@@ -99,12 +113,22 @@ SHADOW_BASE = len(CAR_POINTS)
 SHADOW = [(x * 2.55 * grow, y * 1.06 * grow, 0.0) for grow in (1.10, 1.0) for x, y in ((1, -1), (-1, -1), (1, 1), (-1, 1))]  # two triangle strips
 MESH = np.concatenate((CAR_POINTS, np.array(SHADOW, dtype=np.float32)))
 FACE_STRIPS = np.array([face[0] for face in CAR_FACES])[:, [0, 1, 3, 2]]  # corner order of a triangle strip
-DETAIL_DISTANCE = 45.0  # m, farther cars skip the sides of the body
+DETAIL_DISTANCE = 60.0  # m, farther cars skip the sides of the body
 FACE_KEEP = [material != "paint" or brightness != .74 for _, brightness, material in CAR_FACES]
 
 
+LAMP_ROWS = ((-.6, RED), (0.0, YELLOW), (.6, GREEN))
 FOG_X = np.concatenate(([-6.0, -4.0, -2.0], np.linspace(SEEN_FROM - 1.5, SEEN_FULL, 24))).astype(np.float32)
 FOG_ALPHA = [float(t * t * (3 - 2 * t)) for t in np.clip((SEEN_FULL - (FOG_X[:-1] + FOG_X[1:]) / 2) / (SEEN_FULL + 2.0), 0.0, 1.0)]
+
+
+def squeeze(x):
+  """Where the view draws something x meters ahead."""
+  return np.where(x > 0, SQUEEZE * (1.0 - np.exp(-np.maximum(x, 0.0) / SQUEEZE)), x).astype(np.float32)
+
+
+def growth(x: float) -> float:
+  return 1.0 + GROW_BY * min(1.0, max(0.0, (x - GROW_FROM) / GROW_OVER))
 
 
 class View:
@@ -116,10 +140,16 @@ class View:
     self.cos, self.sin = math.cos(EYE_PITCH), math.sin(EYE_PITCH)
 
   def points(self, x: np.ndarray, y, z=0.0) -> np.ndarray:
-    return self.project(x, y, z)[0]
+    """Screen points of road positions, with the distance squeezed."""
+    return self.project(squeeze(x), y, z)[0]
+
+  def ground(self, x: float, y: float) -> tuple[float, float, float]:
+    """Screen position of one road point and the size of a meter there."""
+    screen, depth = self.project(squeeze(np.array([x], dtype=np.float32)), np.array([y], dtype=np.float32))
+    return float(screen[0, 0]), float(screen[0, 1]), self.focal / max(float(depth[0]), .1)
 
   def project(self, x: np.ndarray, y, z=0.0) -> tuple[np.ndarray, np.ndarray]:
-    """Screen points and their depth. Depth at or below zero is behind the viewpoint."""
+    """Screen points and depth of already squeezed positions. Depth at or below zero is behind the viewpoint."""
     ahead, up = x + EYE_BACK, z - EYE_UP
     depth = ahead * self.cos - up * self.sin
     scale = self.focal / np.maximum(depth, .1)
@@ -203,8 +233,12 @@ class Scene:
 
 
 class SimplifiedRoad:
-  def __init__(self, tracks_source=None, clock=time.monotonic):
+  def __init__(self, tracks_source=None, clock=time.monotonic, lights_source=None):
     self._tracks_source, self._clock = tracks_source, clock
+    self._lights_path = status_path()
+    self._lights_source = lights_source or (lambda now_ns: read_lights(self._lights_path, now_ns))
+    self.signals, self.sign = Signals(), SignMarker()
+    self._directions: tuple | None = None
     self.tracker, self.theme, self.notices = VehicleTracker(), Theme(), StopNotices()
     self.stop_point = StopPoint()
     self.scene: Scene | None = None
@@ -252,6 +286,8 @@ class SimplifiedRoad:
       self.notices.reset()
       self.stop_point = StopPoint()
       self._notice, self._notice_alpha = None, 0.0
+      self.signals.reset()
+      self.sign.reset()
     car = self._fresh(sm, "carState", now_ns)
     v_ego = max(0.0, float(car.vEgo)) if car is not None and math.isfinite(car.vEgo) else 0.0
     self._traveled = (self._traveled + v_ego * dt) % (TICK_SPACING * 2)
@@ -291,7 +327,11 @@ class SimplifiedRoad:
       planned = self.stop_point.d if visible and not following else None
       path_end = self.scene.path.end
     sign_ns = markers.stop_sign_ns if markers is not None else 0
-    notice = self.notices.update(v_ego=v_ego, dt=dt, now=now, sign_seen=0 < sign_ns <= now_ns and now_ns - sign_ns < 1_500_000_000,
+    sign_seen = 0 < sign_ns <= now_ns and now_ns - sign_ns < SIGN_MAX_AGE_NS or self._clear_sign(sm, now_ns)
+    path = self.scene.path if self.scene is not None and self.scene.valid else None
+    self.signals.update(self._lights_source(now_ns) or [], path.at if path is not None else None, dt)
+    self.sign.update(self._sign_position(sm) if sign_seen else None, v_ego, dt, now)
+    notice = self.notices.update(v_ego=v_ego, dt=dt, now=now, sign_seen=sign_seen,
                                  episode=self._episode(sm, now_ns), path_end=path_end, planned=planned,
                                  active=long_active and v_ego > .3)
     if notice is not None:
@@ -303,6 +343,37 @@ class SimplifiedRoad:
 
     braking = car is not None and (car.brakePressed or long_active and control.actuators.accel < -.3)
     return vehicles, self.theme.update(ui_state.light_sensor, now, dt), braking
+
+  @staticmethod
+  def _clear_sign(sm, now_ns: int) -> bool:
+    """One very clear look is enough to draw a stop sign. Stopping for it still needs the planner's own confirmation."""
+    try:
+      sample = sm["slcVisionObservation"].vision.stopSigns
+      return bool(sm.seen["slcVisionObservation"] and sm.recv_frame["slcVisionObservation"] >= ui_state.started_frame and
+                  0 < sample.observedMonoTime <= now_ns and now_ns - sample.observedMonoTime < SIGN_MAX_AGE_NS and
+                  any(item.confidence >= CLEAR_SIGN for item in sample.detections))
+    except (AttributeError, KeyError, TypeError, ValueError):
+      return False
+
+  def _sign_position(self, sm) -> tuple[float, float] | None:
+    """Where the camera's clearest stop sign stands, as (ahead, right) in meters."""
+    try:
+      stops, calibration = sm["slcVisionObservation"].vision, tuple(sm["extrinsicsCalibration"].rpyCalib)
+      sample = stops.stopSigns
+      if str(stops.stream) != "road" or not len(sample.detections) or len(calibration) != 3:
+        return None
+      size = (int(sample.imageWidth), int(sample.imageHeight))
+      if self._directions is None or self._directions[0] != (size, calibration):
+        self._directions = (size, calibration), PixelDirections(ROAD_FOCAL_PX[size], (size[0] / 2, size[1] / 2), calibration)
+      box = max(sample.detections, key=lambda item: item.confidence)
+      height = box.y2Pixels - box.y1Pixels
+      if height <= 0:
+        return None
+      bearing, _ = self._directions[1].direction((box.x1Pixels + box.x2Pixels) / 2, (box.y1Pixels + box.y2Pixels) / 2)
+      distance = ROAD_FOCAL_PX[size] * STOP_SIGN_HEIGHT_M / height
+      return distance * math.cos(bearing), distance * math.sin(bearing)
+    except (AttributeError, KeyError, TypeError, ValueError):
+      return None
 
   # ---- drawing ----
 
@@ -317,9 +388,9 @@ class SimplifiedRoad:
     self._draw_unknown(view, scene, dark, blind_sides)
     # Distance fades into the sky, which also hides the far end of every line.
     left, top, width, height = int(rect.x), int(rect.y), int(rect.width), int(rect.height)
-    fade_top = int(rect.y + (HORIZON + .05) * rect.height)
+    fade_top = int(rect.y + FAR_ROW * rect.height)
     rl.draw_rectangle_gradient_v(left, top, width, fade_top - top, mix("zenith", dark), mix("sky", dark))
-    rl.draw_rectangle_gradient_v(left, fade_top, width, int(.13 * height), mix("sky", dark), mix("sky", dark, 0.0))
+    rl.draw_rectangle_gradient_v(left, fade_top, width, int(.10 * height), mix("sky", dark), mix("sky", dark, 0.0))
     # Corners hold the speed, limit and status icons.
     corner, clear = mix("zenith", dark, .8), mix("zenith", dark, 0.0)
     wide, tall = .30 * width, .36 * height
@@ -329,6 +400,8 @@ class SimplifiedRoad:
     rl.draw_rectangle_gradient_v(left, top + height - low, width, low, mix("unknown", dark, 0.0), mix("unknown", dark, .85))
     if scene is not None and self._notice is not None:
       self._draw_stop_line(view, scene, self._notice, dark)
+    self._draw_signals(view, dark)
+    self._draw_sign(view, scene, dark)
     cars = []
     for vehicle in vehicles:
       center, heading = vehicle.x + VEHICLE_LENGTH / 2, 0.0
@@ -413,11 +486,14 @@ class SimplifiedRoad:
     if not cars:
       return
     place = np.array([car[:3] for car in cars], dtype=np.float32)
+    grow = np.array([[growth(car[0])] for car in cars], dtype=np.float32)
+    rear = squeeze(place[:, :1] - VEHICLE_LENGTH / 2)
+    length = np.maximum(squeeze(place[:, :1] + VEHICLE_LENGTH / 2) - rear, .45 * VEHICLE_LENGTH) * np.sqrt(grow) / VEHICLE_LENGTH
     c, s = np.cos(place[:, 2:3]), np.sin(place[:, 2:3])
-    bx, by = MESH[:, 0], MESH[:, 1]
-    x, y = place[:, :1] + bx * c - by * s, place[:, 1:2] + bx * s + by * c
+    bx, by = MESH[:, 0] * length, MESH[:, 1] * grow
+    x, y = rear + VEHICLE_LENGTH / 2 * length + bx * c - by * s, place[:, 1:2] + bx * s + by * c
     count = len(MESH)
-    screen, depth = view.project(x.ravel(), y.ravel(), np.tile(MESH[:, 2], len(cars)))
+    screen, depth = view.project(x.ravel(), y.ravel(), (MESH[:, 2] * grow).ravel())
     screen, depth = screen.reshape(-1, count, 2), depth.reshape(-1, count)
     strips = screen[:, FACE_STRIPS]  # car, face, corner, xy
     a, b = strips[:, :, 3] - strips[:, :, 0], strips[:, :, 2] - strips[:, :, 1]  # the two diagonals
@@ -446,7 +522,7 @@ class SimplifiedRoad:
   def _draw_stop_line(self, view: View, scene: Scene, notice: StopNotice, dark: float) -> None:
     x = min(notice.distance, 95.0)
     left, right = self._stop_edges(scene, x)
-    corners = view.project(np.array([x, x, x + .8, x + .8]), np.array([left, right, right, left]))[0]
+    corners = view.points(np.array([x, x, x + 1.2, x + 1.2]), np.array([left, right, right, left]))
     thin = 9.0 - float(corners[0, 1] - corners[3, 1])
     if thin > 0:  # never thinner than this on screen
       corners[:2, 1] += thin / 2
@@ -455,7 +531,9 @@ class SimplifiedRoad:
 
   def _draw_notice(self, view: View, notice: StopNotice, dark: float) -> None:
     """A label in the sky, always in the same place, so it never covers traffic."""
-    text = ("Stopping" if notice.committed else "Planning to stop") + (": stop sign" if notice.sign else ": light or sign")
+    light = light_ahead(self.signals.lights())
+    reason = "stop sign" if notice.sign else f"{light} light" if light in (RED, YELLOW) else "light or sign"
+    text = ("Stopping" if notice.committed else "Planning to stop") + ": " + reason
     ahead = max(0.0, notice.distance - RADAR_TO_CAMERA)
     metric = ui_state.is_metric
     distance = f"{round(ahead / 5) * 5} m" if metric else f"{round(ahead * CV.METER_TO_FOOT / 10) * 10} ft"
@@ -464,7 +542,7 @@ class SimplifiedRoad:
     first, second = measure_text_cached(bold, text, size), measure_text_cached(medium, distance, small)
     height, icon, pad, gap = 104.0, 72.0, 24.0, 22.0
     width = pad + icon + gap + first.x + gap + second.x + pad + 8
-    left, top = view.x + (view.width - width) / 2, view.y + .115 * view.height
+    left, top = view.x + (view.width - width) / 2, view.y + .03 * view.height
     alpha = self._notice_alpha
     fill = mix("stop" if notice.committed else "plan", dark, .96 * alpha)
     white = rl.Color(255, 255, 255, int(255 * alpha))
@@ -474,7 +552,7 @@ class SimplifiedRoad:
     if notice.sign:
       self._octagon(center, icon / 2, ink, fill)
     else:
-      self._signal(center, icon / 2, ink, fill, alpha)
+      self._signal(center, icon / 2, ink, fill, alpha, light if light in (RED, YELLOW) else RED)
     x0 = left + pad + icon + gap
     rl.draw_text_ex(bold, text, rl.Vector2(x0, top + (height - size * FONT_SCALE) / 2), size, 0, ink)
     rl.draw_text_ex(medium, distance, rl.Vector2(x0 + first.x + gap, top + (height - small * FONT_SCALE) / 2), small, 0, ink)
@@ -488,8 +566,67 @@ class SimplifiedRoad:
     rl.draw_rectangle_rec(rl.Rectangle(center[0] - bar, center[1] - radius * .09, 2 * bar, radius * .18), fill)
 
   @staticmethod
-  def _signal(center: tuple[float, float], radius: float, ink: rl.Color, fill: rl.Color, alpha: float) -> None:
+  def _signal(center: tuple[float, float], radius: float, ink: rl.Color, fill: rl.Color, alpha: float, lit: str) -> None:
     rl.draw_rectangle_rounded(rl.Rectangle(center[0] - radius * .5, center[1] - radius, radius, 2 * radius), .45, 8, ink)
-    for row, on in ((-.6, True), (0.0, False), (.6, False)):
-      color = rl.Color(232, 32, 44, int(255 * alpha)) if on else rl.Color(fill.r, fill.g, fill.b, int(90 * alpha))
+    for row, name in LAMP_ROWS:
+      color = rl.Color(*LIGHT_COLORS[name], int(255 * alpha)) if name == lit else rl.Color(fill.r, fill.g, fill.b, int(90 * alpha))
       rl.draw_circle_v(rl.Vector2(center[0], center[1] + row * radius), radius * .25, color)
+
+  def _draw_signals(self, view: View, dark: float) -> None:
+    """The next intersection's traffic lights, hanging from one arm. Sized to be read at a glance, not to scale."""
+    shown = self.signals.shown
+    if not shown:
+      return
+    alpha = max(head.alpha for head in shown)
+    near = min(shown, key=lambda head: head.x)
+    _, ground, meter = view.ground(near.x, near.y)
+    tall = min(max(3.8 * meter, .115 * view.height), .19 * view.height)
+    wide = .42 * tall
+    top = max(ground - max(.55 * tall, 2.6 * meter) - tall, view.y + .165 * view.height)
+    heads = sorted(((view.ground(near.x, head.y)[0], head) for head in shown), key=lambda item: item[0])
+    xs = [x for x, _ in heads]
+    for _ in range(3):  # keep neighboring lights apart
+      for i in range(len(xs) - 1):
+        gap = 1.25 * wide - (xs[i + 1] - xs[i])
+        if gap > 0:
+          xs[i], xs[i + 1] = xs[i] - gap / 2, xs[i + 1] + gap / 2
+    edge = view.width * .06
+    xs = [min(max(x, view.x + edge), view.x + view.width - edge) for x in xs]
+    pole, arm = mix("pole", dark, alpha), max(5.0, .055 * tall)
+    post = min(max(xs[-1] + 1.3 * wide, view.ground(near.x, near.path_y + 6.5)[0]), view.x + view.width - .5 * edge)
+    rl.draw_rectangle_rec(rl.Rectangle(xs[0], top + .18 * tall, post - xs[0], arm), pole)
+    rl.draw_rectangle_rec(rl.Rectangle(post - arm / 2, top + .18 * tall, 1.25 * arm, max(0.0, ground - top - .18 * tall)), pole)
+    for x, (_, head) in zip(xs, heads, strict=True):
+      self._draw_light(x, top, wide, tall, head, dark)
+
+  @staticmethod
+  def _draw_light(x: float, top: float, wide: float, tall: float, head, dark: float) -> None:
+    alpha, color = head.alpha, LIGHT_COLORS[head.color]
+    row = {RED: -.6, YELLOW: 0.0, GREEN: .6}[head.color]
+    lamp = rl.Vector2(x, top + tall * (.5 + .5 * row))
+    glow = rl.Color(*color, int((70 + 50 * dark) * alpha))
+    for grow in (.62, .46):
+      rl.draw_circle_v(lamp, tall * grow, rl.Color(glow.r, glow.g, glow.b, glow.a // 3))
+    rl.draw_rectangle_rounded(rl.Rectangle(x - wide / 2, top, wide, tall), .5, 8, mix("housing", dark, alpha))
+    for offset, name in LAMP_ROWS:
+      lit = name == head.color
+      rl.draw_circle_v(rl.Vector2(x, top + tall * (.5 + .5 * offset)), tall * .135, rl.Color(*color, int(255 * alpha)) if lit else mix("unlit", dark, alpha))
+
+  def _draw_sign(self, view: View, scene: Scene | None, dark: float) -> None:
+    sign = self.sign
+    if sign.alpha <= .01 or sign.x is None:
+      return
+    beside = scene.path.at(sign.x) + LANE_HALF_WIDTH + 1.0 if scene is not None else LANE_HALF_WIDTH + 1.0
+    x, ground, meter = view.ground(sign.x, max(sign.y, beside))
+    radius = min(max(.95 * meter, .05 * view.height), .10 * view.height)
+    y = max(ground - max(2.4 * radius, 2.1 * meter), view.y + .165 * view.height + radius)
+    x = min(x, view.x + view.width - 1.5 * radius)
+    width = max(5.0, .12 * radius)
+    rl.draw_rectangle_rec(rl.Rectangle(x - width / 2, y, width, max(0.0, ground - y)), mix("pole", dark, sign.alpha))
+    white, red = rl.Color(255, 255, 255, int(255 * sign.alpha)), rl.Color(206, 28, 42, int(255 * sign.alpha))
+    angles = np.radians(22.5 + 45 * np.arange(8))
+    for scale, color in ((1.08, white), (.98, red)):
+      convex(np.stack((x + radius * scale * np.cos(angles), y + radius * scale * np.sin(angles)), axis=1).astype(np.float32), color)
+    font, size = gui_app.font(FontWeight.BOLD), max(16, round(.62 * radius))
+    text = measure_text_cached(font, "STOP", size)
+    rl.draw_text_ex(font, "STOP", rl.Vector2(x - text.x / 2, y - size * FONT_SCALE / 2), size, 0, white)

@@ -86,6 +86,11 @@ def steering_learning(started: bool, params: Params, CP: car.CarParams) -> bool:
   return preference.valid and preference.enabled
 
 
+def traffic_lights(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Draws lights in the simplified driving view and nothing else.
+  return started and params.get("CameraView", return_default=True) == 5
+
+
 def vision_slc_development(started: bool, params: Params, CP: car.CarParams) -> bool:
   from openpilot.starpilot.feature_runtime import enabled as feature_enabled
 
@@ -176,6 +181,7 @@ procs = [
   ModeldProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  PythonProcess("traffic_lights", "openpilot.starpilot.traffic_lights.trafficlightsd", traffic_lights, restart_on_exit=True),
   PythonProcess("vision_slc", "openpilot.starpilot.speed_limits.vision.producer", vision_slc_development),
   PythonProcess("navmapd", "openpilot.starpilot.navigation.navmapd", nav_model, enabled=COMMA_HARDWARE),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
