@@ -34,7 +34,7 @@ def test_distance_is_squeezed_in_order_and_far_cars_stay_readable():
 
 def test_own_car_and_road_are_inside_the_view():
   view = simplified.View(RECT)
-  points, _ = view.project(simplified.CAR_POINTS[:, 0] + simplified.EGO_CENTER, simplified.CAR_POINTS[:, 1], simplified.CAR_POINTS[:, 2])
+  points, _ = view.project(simplified.SEDAN.points[:, 0] + simplified.EGO_CENTER, simplified.SEDAN.points[:, 1], simplified.SEDAN.points[:, 2])
   assert points[:, 1].max() < RECT.y + .87 * RECT.height and points[:, 1].min() > RECT.y + .5 * RECT.height
 
 
@@ -42,7 +42,8 @@ def test_drawn_polygons_all_wind_the_way_raylib_shows(monkeypatch):
   drawn = []
   monkeypatch.setattr(simplified, 'draw_triangle_strip', lambda points, count, color: drawn.append(np.array(points[:3])))
   view = simplified.View(RECT)
-  simplified.SimplifiedRoad(lambda: None)._draw_cars(view, [(60., 3.5, 0., 'car', 1., False), (30., -3.5, .1, 'car', 1., False)], 0.)
+  simplified.SimplifiedRoad(lambda: None)._draw_blocks(view, [(60., 3.5, 0., 'car', 1., 1.85, 1.5), (30., -3.5, .1, 'car', 1., 2.6, 3.4)], 0.)
+  simplified.SimplifiedRoad(lambda: None)._draw_own_car(view, 0., True)
   simplified.convex(np.array([(0, 0), (10, 0), (10, 10), (0, 10)], dtype=np.float32), rl.WHITE)
   x = np.array([5., 20.], dtype=np.float32)
   simplified.ribbon(view.points(x, -1.), view.points(x, 1.), rl.WHITE)

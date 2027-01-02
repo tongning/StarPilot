@@ -171,3 +171,14 @@ def test_pace_ignores_a_flicker():
   for _ in range(100):
     pace.update(-1.3, DT)
   assert pace.update(1., DT) < -.7
+
+
+def test_vehicle_grows_to_its_measured_size():
+  tracker = VehicleTracker()
+  drive(tracker, 20, lambda i: [(7, 20., 3.5, 0.)])
+  car = tracker.tracks[7]
+  tracker.resize({7: (2.5, 3.6), 99: (1., 1.)}, DT)
+  assert 1.5 < car.height < 2.
+  for _ in range(100):
+    tracker.resize({7: (2.5, 3.6)}, DT)
+  assert (car.width, car.height) == pytest.approx((2.5, 3.6), abs=.01)

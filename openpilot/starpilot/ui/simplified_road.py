@@ -18,7 +18,7 @@ from openpilot.starpilot.ui.path_markers import PathMarkerInput, StopPoint
 from openpilot.starpilot.ui.raylib import draw_triangle_strip, rl
 from openpilot.starpilot.traffic_lights.geometry import PixelDirections
 from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW
-from openpilot.starpilot.traffic_lights.status import read_lights, status_path
+from openpilot.starpilot.traffic_lights.status import RoadStatus, read_status, status_path
 from openpilot.starpilot.ui.simplified_scene import (Pace, Signals, SignMarker, StopNotice, StopNotices, Theme, VEHICLE_LENGTH,
                                                      Vehicle, VehicleTracker, light_ahead)
 from openpilot.starpilot.speed_limits.vision.stop_observation import ROAD_FOCAL_PX, STOP_SIGN_HEIGHT_M
@@ -35,6 +35,9 @@ DRAW_DISTANCE = 110.0  # m
 EYE_BACK, EYE_UP, EYE_PITCH = 11.5, 5.0, math.radians(15.5)
 FOCAL, CENTER_Y = 1.20, .49
 # The screen is small, so the view is not to scale: the distance is squeezed and far objects are drawn larger.
+MAX_DRAWN_WIDTH = 3.2  # m, so an enlarged vehicle still fits its lane
+FLATTEN = .5  # vehicles are low slabs, so the road and the traffic behind them stay visible
+TALL, TALL_LENGTH = 2.5, 9.0  # m, trucks and buses are longer than they look from behind
 SQUEEZE = 42.0  # m. Nearby distances are true; the whole road ahead fits in this length.
 GROW_FROM, GROW_OVER, GROW_BY = 6.0, 45.0, .75
 FAR_ROW = CENTER_Y + FOCAL * math.tan(math.atan(EYE_UP / (EYE_BACK + SQUEEZE)) - EYE_PITCH)  # where the squeezed road ends, in screen heights
@@ -63,10 +66,10 @@ COLORS = {
   "edge": ((160, 166, 174), (92, 99, 110)),
   "path": ((36, 104, 246), (52, 122, 255)),
   "idle": ((172, 178, 187), (84, 91, 102)),
-  "car": ((150, 156, 165), (116, 123, 134)),
-  "lead": ((96, 104, 116), (168, 176, 188)),
+  "car": ((96, 142, 208), (40, 84, 160)),
+  "lead": ((44, 104, 204), (84, 144, 236)),
   "glass": ((52, 58, 68), (28, 32, 39)),
-  "ego": ((34, 84, 214), (56, 112, 240)),
+  "ego": ((226, 231, 239), (214, 220, 230)),
   "shadow": ((60, 68, 80), (0, 0, 0)),
   "stop": ((222, 40, 52), (240, 62, 70)),
   "plan": ((214, 128, 10), (255, 176, 46)),
@@ -111,13 +114,38 @@ def _car_mesh():
   return np.array(points, dtype=np.float32), faces
 
 
-CAR_POINTS, CAR_FACES = _car_mesh()
-SHADOW_BASE = len(CAR_POINTS)
-SHADOW = [(x * 2.55 * grow, y * 1.06 * grow, 0.0) for grow in (1.10, 1.0) for x, y in ((1, -1), (-1, -1), (1, 1), (-1, 1))]  # two triangle strips
-MESH = np.concatenate((CAR_POINTS, np.array(SHADOW, dtype=np.float32)))
-FACE_STRIPS = np.array([face[0] for face in CAR_FACES])[:, [0, 1, 3, 2]]  # corner order of a triangle strip
-DETAIL_DISTANCE = 60.0  # m, farther cars skip the sides of the body
-FACE_KEEP = [material != "paint" or brightness != .74 for _, brightness, material in CAR_FACES]
+def _block_mesh():
+  """A plain block with rounded corners and a soft upper edge, one unit long, wide and high. The type of a vehicle is unknown."""
+  def ring(inset: float, z: float):
+    x, y, cut = .5 - inset * .5, .5 - inset, .2
+    return [(-x, -y + cut, z), (-x, y - cut, z), (-x + cut / 2, y, z), (x - cut / 2, y, z),
+            (x, y - cut, z), (x, -y + cut, z), (x - cut / 2, -y, z), (-x + cut / 2, -y, z)]
+
+  points = [*ring(0.0, .1), *ring(0.0, .8), *ring(.06, 1.0)]
+  rear, side, front = .74, .6, .64
+  shades = (rear, .67, side, front, front, front, side, .67)
+  faces: list[tuple[tuple[int, int, int, int], float, str]] = []
+  for i in range(8):
+    j = (i + 1) % 8
+    faces.append(((i, j, 8 + j, 8 + i), shades[i], "paint"))
+    faces.append(((8 + i, 8 + j, 16 + j, 16 + i), 1.28, "edge"))
+  faces += [((16, 17, 18, 23), 1.1, "paint"), ((23, 18, 19, 22), 1.1, "paint"), ((22, 19, 20, 21), 1.1, "paint")]
+  return np.array(points, dtype=np.float32), faces
+
+
+class Mesh:
+  """Corner points with two shadow strips appended, and faces as triangle strips."""
+  def __init__(self, points: np.ndarray, faces, length: float, width: float):
+    shadow = [(x * length * grow, y * width * grow, 0.0) for grow in (1.10, 1.0) for x, y in ((1, -1), (-1, -1), (1, 1), (-1, 1))]
+    self.points = np.concatenate((points, np.array(shadow, dtype=np.float32)))
+    self.shadow = len(points)
+    self.faces = faces
+    self.strips = np.array([face[0] for face in faces])[:, [0, 1, 3, 2]]
+
+
+SEDAN = Mesh(*_car_mesh(), 2.55, 1.06)
+BLOCK = Mesh(*_block_mesh(), .53, .56)
+DETAIL_DISTANCE = 60.0  # m, farther blocks go without the soft edge
 
 
 LAMP_ROWS = ((-.6, RED), (0.0, YELLOW), (.6, GREEN))
@@ -243,10 +271,10 @@ class Scene:
 
 
 class SimplifiedRoad:
-  def __init__(self, tracks_source=None, clock=time.monotonic, lights_source=None):
+  def __init__(self, tracks_source=None, clock=time.monotonic, status_source=None):
     self._tracks_source, self._clock = tracks_source, clock
-    self._lights_path = status_path()
-    self._lights_source = lights_source or (lambda now_ns: read_lights(self._lights_path, now_ns))
+    self._status_path = status_path()
+    self._status_source = status_source or (lambda now_ns: read_status(self._status_path, now_ns))
     self.signals, self.sign, self.pace = Signals(), SignMarker(), Pace()
     self._directions: tuple | None = None
     self.tracker, self.theme, self.notices = VehicleTracker(), Theme(), StopNotices()
@@ -318,6 +346,8 @@ class SimplifiedRoad:
     points = self._radar(now_ns)
     if points is not None or new_model and lead is not None and not self.tracker.tracks:
       self.tracker.observe(points or [], lead, v_ego, now)
+    status = self._status_source(now_ns) or RoadStatus()
+    self.tracker.resize(status.sizes, dt)
     vehicles = self.tracker.step(v_ego, dt, now)
     for vehicle in vehicles:
       vehicle.lead = False
@@ -342,7 +372,7 @@ class SimplifiedRoad:
     sign_ns = markers.stop_sign_ns if markers is not None else 0
     sign_seen = 0 < sign_ns <= now_ns and now_ns - sign_ns < SIGN_MAX_AGE_NS or self._clear_sign(sm, now_ns)
     path = self.scene.path if self.scene is not None and self.scene.valid else None
-    self.signals.update(self._lights_source(now_ns) or [], path.at if path is not None else None, dt)
+    self.signals.update(status.lights, path.at if path is not None else None, dt)
     self.sign.update(self._sign_position(sm) if sign_seen else None, v_ego, dt, now)
     notice = self.notices.update(v_ego=v_ego, dt=dt, now=now, sign_seen=sign_seen,
                                  episode=self._episode(sm, now_ns), path_end=path_end, planned=planned,
@@ -415,14 +445,15 @@ class SimplifiedRoad:
       self._draw_stop_line(view, scene, self._notice, dark)
     self._draw_signals(view, dark)
     self._draw_sign(view, scene, dark)
-    cars = []
+    blocks = []
     for vehicle in vehicles:
       center, heading = vehicle.x + VEHICLE_LENGTH / 2, 0.0
       if scene is not None:
         heading = math.atan2(scene.path.at(center + 3) - scene.path.at(center - 3), 6.0)
       far = min(1.0, max(0.0, (DRAW_DISTANCE + 10 - vehicle.x) / 30))
-      cars.append((center, vehicle.y, heading, "lead" if vehicle.lead else "car", vehicle.alpha * far, False))
-    self._draw_cars(view, [*cars, (EGO_CENTER, 0.0, 0.0, "ego", 1.0, braking)], dark)
+      blocks.append((vehicle.x, vehicle.y, heading, "lead" if vehicle.lead else "car", vehicle.alpha * far, vehicle.width, vehicle.height))
+    self._draw_blocks(view, blocks, dark)
+    self._draw_own_car(view, dark, braking)
     if scene is not None and self._notice is not None:
       self._draw_notice(view, self._notice, dark)
 
@@ -496,37 +527,49 @@ class SimplifiedRoad:
         first = base + i
         ribbon(screen[first:first + 2], screen[first + count:first + count + 2], mix(name, dark, strength * alpha))
 
-  def _draw_cars(self, view: View, cars: list[tuple[float, float, float, str, float, bool]], dark: float) -> None:
-    """cars: (center x, y, heading, color, alpha, brake lights), farthest first."""
-    cars = [car for car in cars if car[4] > .01 and car[0] > -4]
-    if not cars:
+  def _draw_blocks(self, view: View, vehicles: list[tuple[float, float, float, str, float, float, float]], dark: float) -> None:
+    """vehicles: (rear x, y, heading, color, alpha, width, height), farthest first."""
+    vehicles = [vehicle for vehicle in vehicles if vehicle[4] > .01]
+    if not vehicles:
       return
-    place = np.array([car[:3] for car in cars], dtype=np.float32)
-    grow = np.array([[growth(car[0])] for car in cars], dtype=np.float32)
-    rear = squeeze(place[:, :1] - VEHICLE_LENGTH / 2)
-    length = np.maximum(squeeze(place[:, :1] + VEHICLE_LENGTH / 2) - rear, .45 * VEHICLE_LENGTH) * np.sqrt(grow) / VEHICLE_LENGTH
+    place = np.array([(*v[:3], v[5], v[6]) for v in vehicles], dtype=np.float32)
+    grow = np.array([[growth(v[0] + VEHICLE_LENGTH / 2)] for v in vehicles], dtype=np.float32)
+    width, height = np.minimum(place[:, 3:4] * grow, MAX_DRAWN_WIDTH), FLATTEN * place[:, 4:5] * grow
+    real = np.where(place[:, 4:5] > TALL, TALL_LENGTH, VEHICLE_LENGTH)
+    rear = squeeze(place[:, :1])
+    length = np.maximum(squeeze(place[:, :1] + real) - rear, .62 * real) * np.sqrt(grow)
     c, s = np.cos(place[:, 2:3]), np.sin(place[:, 2:3])
-    bx, by = MESH[:, 0] * length, MESH[:, 1] * grow
-    x, y = rear + VEHICLE_LENGTH / 2 * length + bx * c - by * s, place[:, 1:2] + bx * s + by * c
-    count = len(MESH)
-    screen, depth = view.project(x.ravel(), y.ravel(), (MESH[:, 2] * grow).ravel())
+    bx, by = BLOCK.points[:, 0] * length, BLOCK.points[:, 1] * width
+    x, y = rear + length / 2 + bx * c - by * s, place[:, 1:2] + bx * s + by * c
+    self._draw_meshes(view, BLOCK, x, y, BLOCK.points[:, 2] * height, [(v[3], v[4], False, v[0] > DETAIL_DISTANCE) for v in vehicles], dark)
+
+  def _draw_own_car(self, view: View, dark: float, braking: bool) -> None:
+    points = SEDAN.points
+    self._draw_meshes(view, SEDAN, points[None, :, 0] + EGO_CENTER, points[None, :, 1], points[None, :, 2], [("ego", 1.0, braking, False)], dark)
+
+  @staticmethod
+  def _draw_meshes(view: View, mesh: Mesh, x: np.ndarray, y: np.ndarray, z: np.ndarray, looks: list[tuple[str, float, bool, bool]], dark: float) -> None:
+    """x, y, z: already squeezed corner positions, one row each. looks: (color, alpha, brake lights, plain)."""
+    count = len(mesh.points)
+    screen, depth = view.project(x.ravel(), y.ravel(), z.ravel())
     screen, depth = screen.reshape(-1, count, 2), depth.reshape(-1, count)
-    strips = screen[:, FACE_STRIPS]  # car, face, corner, xy
+    strips = screen[:, mesh.strips]  # vehicle, face, corner, xy
     a, b = strips[:, :, 3] - strips[:, :, 0], strips[:, :, 2] - strips[:, :, 1]  # the two diagonals
     facing = a[:, :, 0] * b[:, :, 1] - a[:, :, 1] * b[:, :, 0] < 0  # also the winding raylib draws
-    order = np.argsort(-depth[:, FACE_STRIPS].mean(axis=2), axis=1, kind="stable")
-    for index, (far, _, _, name, alpha, braking) in enumerate(cars):
+    order = np.argsort(-depth[:, mesh.strips].mean(axis=2), axis=1, kind="stable")
+    for index, (name, alpha, braking, plain) in enumerate(looks):
       for face, strength in ((0, .16), (1, .28)):
-        draw_triangle_strip(screen[index, SHADOW_BASE + 4 * face:SHADOW_BASE + 4 * face + 4], 4, mix("shadow", dark, strength * alpha))
-      visible, quads, simple = facing[index], strips[index], far > DETAIL_DISTANCE
+        start = mesh.shadow + 4 * face
+        draw_triangle_strip(screen[index, start:start + 4], 4, mix("shadow", dark, strength * alpha * (1.9 if name == "ego" else 1.0)))
+      visible, quads = facing[index], strips[index]
       for face in order[index]:
-        if not visible[face] or simple and not FACE_KEEP[face]:
+        if not visible[face]:
           continue
-        _, shade, material = CAR_FACES[face]
+        _, shade, material = mesh.faces[face]
         if material == "lamp":
           color = _lamp(braking, 5 * round(51 * alpha))
         else:
-          color = mix("glass" if material == "glass" else name, dark, alpha, shade)
+          color = mix("glass" if material == "glass" else name, dark, alpha, 1.0 if plain and material == "edge" else shade)
         draw_triangle_strip(quads[face], 4, color)
 
   def _stop_edges(self, scene: Scene, x: float) -> tuple[float, float]:

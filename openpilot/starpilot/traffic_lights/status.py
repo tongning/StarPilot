@@ -1,4 +1,5 @@
-"""The newest traffic lights, handed from the finder to the screen through a small file in memory. Display only."""
+"""The newest traffic lights and vehicle sizes, handed to the screen through a small file in memory. Display only."""
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -8,24 +9,32 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.starpilot.traffic_lights.geometry import Light
 from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW
 
-VERSION = 1
+VERSION = 2
 MAX_AGE_NS = 1_200_000_000
 MAX_BYTES = 4096
+MAX_SIZES = 40
 
 
 def status_path() -> Path:
   return Path(Paths.shm_path()) / f"starpilot-traffic-lights-{os.environ.get('OPENPILOT_PREFIX') or 'default'}.json"
 
 
-def write_lights(path: Path, stamp_ns: int, lights: list[Light]) -> None:
-  rows = [[light.key, light.color, round(light.bearing, 4), round(light.distance, 1), round(light.height, 1)] for light in lights]
+@dataclass(frozen=True)
+class RoadStatus:
+  lights: list[Light] = field(default_factory=list)
+  sizes: dict[int, tuple[float, float]] = field(default_factory=dict)  # radar track: (width, height) in meters
+
+
+def write_status(path: Path, stamp_ns: int, status: RoadStatus) -> None:
+  lights = [[light.key, light.color, round(light.bearing, 4), round(light.distance, 1), round(light.height, 1)] for light in status.lights]
+  sizes = [[key, round(width, 2), round(height, 2)] for key, (width, height) in status.sizes.items()][:MAX_SIZES]
   temporary = path.with_suffix(f".{os.getpid()}.tmp")
-  temporary.write_text(json.dumps({"version": VERSION, "stamp": stamp_ns, "lights": rows}, separators=(",", ":")))
+  temporary.write_text(json.dumps({"version": VERSION, "stamp": stamp_ns, "lights": lights, "sizes": sizes}, separators=(",", ":")))
   os.replace(temporary, path)
 
 
-def read_lights(path: Path, now_ns: int) -> list[Light] | None:
-  """The current lights, or None when the finder is not running or its answer is old."""
+def read_status(path: Path, now_ns: int) -> RoadStatus | None:
+  """The current status, or None when the finder is not running or its answer is old."""
   try:
     with open(path, "rb") as file:
       raw = file.read(MAX_BYTES + 1)
@@ -34,7 +43,9 @@ def read_lights(path: Path, now_ns: int) -> list[Light] | None:
       return None
     lights = [Light(int(key), str(color), float(bearing), float(distance), float(height))
               for key, color, bearing, distance, height in document["lights"][:6]]
+    sizes = {int(key): (float(width), float(height)) for key, width, height in document["sizes"][:MAX_SIZES]}
   except (OSError, ValueError, TypeError, KeyError):
     return None
-  return [light for light in lights if light.color in (RED, YELLOW, GREEN) and
-          all(map(math.isfinite, (light.bearing, light.distance, light.height))) and light.distance > 0]
+  return RoadStatus([light for light in lights if light.color in (RED, YELLOW, GREEN) and
+                     all(map(math.isfinite, (light.bearing, light.distance, light.height))) and light.distance > 0],
+                    {key: size for key, size in sizes.items() if .3 < size[0] < 4 and .3 < size[1] < 6})

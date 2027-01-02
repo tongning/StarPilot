@@ -84,6 +84,10 @@ class SpotTracker:
                now - t.checked_at > CHECK_AGAIN_S * (t.checks > 0)]
     return sorted(waiting, key=lambda t: (t.checks, -t.size))
 
+  def fresh(self, now: float) -> bool:
+    """Did a spot just appear that will soon need a look?"""
+    return any(not t.confirmed and t.checks == 0 and now - t.born < 1.0 for t in self.tracks)
+
   def apply(self, boxes: list[tuple[float, float, float, float, float]], taken_at: float, crop: tuple[float, float, float, float]) -> None:
     """boxes: detector results in full-frame pixels for the picture taken at taken_at. crop: the area it looked at."""
     for track in self.tracks:

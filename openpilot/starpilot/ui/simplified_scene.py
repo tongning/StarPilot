@@ -8,6 +8,7 @@ import math
 
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.starpilot.traffic_lights.geometry import Light
+from openpilot.starpilot.traffic_lights.sizes import STANDARD
 
 VEHICLE_LENGTH = 4.7  # m. Radar reports the nearest face, so the drawn center is half a length farther.
 MAX_AHEAD = 120.0  # m
@@ -23,6 +24,7 @@ SAME_VEHICLE = (6.0, 1.7)  # m ahead, m sideways: one car often returns several 
 FADE_IN, FADE_OUT = 0.25, 0.35  # s
 GONE = 0.4  # s without a radar point before a vehicle starts to fade
 POSITION_GAIN = (6.0, 4.0)  # 1/s ahead, sideways
+RESIZE_S = 0.5
 
 DARK_BELOW, LIGHT_ABOVE = 70.0, 85.0  # UI light level. Recorded days read 94-100, lit streets at night 0-64.
 THEME_DWELL = 4.0  # s, longer than an underpass
@@ -48,6 +50,8 @@ class Vehicle:
   camera: bool = False
   alpha: float = 0.0
   lead: bool = False
+  width: float = STANDARD[0]  # m, eased toward the measured size
+  height: float = STANDARD[1]
 
 
 @dataclass
@@ -93,6 +97,16 @@ class VehicleTracker:
       car.x, car.y = car.x + .2 * (x - car.x), car.y + .2 * (y - car.y)
       car.speed, car.seen, car.frames = speed, now, car.frames + 1
       car.vehicle |= car.frames >= 2 * CONFIRM_FRAMES
+
+  def resize(self, sizes: dict[int, tuple[float, float]], dt: float) -> None:
+    """Grow or shrink vehicles smoothly to the sizes measured for their radar tracks."""
+    blend = min(1.0, dt / RESIZE_S)
+    for key, car in self.tracks.items():
+      if (size := sizes.get(key)) is not None:
+        if car.alpha <= 0:
+          car.width, car.height = size
+        car.width += blend * (size[0] - car.width)
+        car.height += blend * (size[1] - car.height)
 
   def step(self, v_ego: float, dt: float, now: float) -> list[Vehicle]:
     """Advance to this screen frame and return the vehicles to draw, farthest first."""

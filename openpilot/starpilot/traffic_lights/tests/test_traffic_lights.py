@@ -7,9 +7,11 @@ import pytest
 
 from openpilot.starpilot.traffic_lights.detector import INPUT_HEIGHT, INPUT_WIDTH, crop_for
 from openpilot.starpilot.traffic_lights.geometry import Approach, Light, PixelDirections, next_lights
+from openpilot.starpilot.traffic_lights.sizes import VehicleSizes
 from openpilot.starpilot.traffic_lights.spots import GREEN, RED, YELLOW, Spot, find_spots
-from openpilot.starpilot.traffic_lights.status import MAX_AGE_NS, read_lights, write_lights
+from openpilot.starpilot.traffic_lights.status import MAX_AGE_NS, RoadStatus, read_status, write_status
 from openpilot.starpilot.traffic_lights.tracker import LOST_S, SpotTracker
+from openpilot.starpilot.traffic_lights.trafficlightsd import RoadFinder
 
 cv2 = pytest.importorskip("cv2")
 CHROMA = {RED: (100, 220), GREEN: (118, 70), YELLOW: (60, 160), "white": (128, 128), "halo": (96, 215)}
@@ -161,20 +163,85 @@ def test_crop_holds_the_first_spot_and_stays_inside():
 
 def test_status_round_trip_and_rejection(tmp_path):
   path = tmp_path / "lights.json"
-  assert read_lights(path, 10) is None
-  write_lights(path, 1000, [Light(4, GREEN, -.05, 61.24, 5.2)])
-  assert read_lights(path, 2000) == [Light(4, GREEN, -.05, 61.2, 5.2)]
-  assert read_lights(path, 1000 + MAX_AGE_NS) is None and read_lights(path, 10) is None
-  for bad in ("", "[]", '{"version":2,"stamp":1,"lights":[]}', '{"version":1,"stamp":1,"lights":[[1]]}', json.dumps({"version": 1, "stamp": 1}), "x" * 5000):
+  assert read_status(path, 10) is None
+  write_status(path, 1000, RoadStatus([Light(4, GREEN, -.05, 61.24, 5.2)], {7: (1.852, 1.5)}))
+  assert read_status(path, 2000) == RoadStatus([Light(4, GREEN, -.05, 61.2, 5.2)], {7: (1.85, 1.5)})
+  assert read_status(path, 1000 + MAX_AGE_NS) is None and read_status(path, 10) is None
+  for bad in ("", "[]", '{"version":1,"stamp":1,"lights":[],"sizes":[]}', '{"version":2,"stamp":1,"lights":[[1]],"sizes":[]}',
+              json.dumps({"version": 2, "stamp": 1}), "x" * 5000):
     path.write_text(bad)
-    assert read_lights(path, 2) is None
-  path.write_text('{"version":1,"stamp":1,"lights":[[1,"purple",0,10,5],[2,"red",0,-4,5]]}')
-  assert read_lights(path, 2) == []
+    assert read_status(path, 2) is None
+  path.write_text('{"version":2,"stamp":1,"lights":[[1,"purple",0,10,5],[2,"red",0,-4,5]],"sizes":[[3,99,2]]}')
+  assert read_status(path, 2) == RoadStatus()
+
+
+CROP = (0, 0, WIDTH, HEIGHT)
+
+
+def box(kind, x, y, width, height):
+  """The camera's box of a vehicle with its rear at x ahead, y right, seen on a flat road."""
+  scale = 2648. / x
+  left, bottom = WIDTH / 2 + scale * (y - width / 2), HEIGHT / 2 + scale * 1.22
+  return kind, left, bottom - scale * height, left + scale * width, bottom
+
+
+def measure(*boxes, points, looks=3):
+  sizes = VehicleSizes()
+  for i in range(looks):
+    sizes.refresh(points, i * 2.)
+    sizes.observe(list(boxes), points, directions(), CROP, i * 2.)
+  return sizes
+
+
+def test_vehicle_size_from_camera_and_radar():
+  points = [(1, 40., 0.), (2, 41., .3), (3, 30., 3.4)]
+  sizes = measure(box("truck", 40., 0., 2.5, 3.5), points=points).sizes()
+  assert sizes[1] == pytest.approx((2.5, 3.5), abs=.05) and sizes[2] == sizes[1] and 3 not in sizes
+
+
+def test_size_needs_two_looks_and_a_believable_height():
+  points = [(1, 40., 0.)]
+  assert not measure(box("car", 40., 0., 1.8, 1.5), points=points, looks=1).sizes()
+  night = measure(box("car", 40., 0., 1.7, .6), points=points)
+  assert not night.sizes()
+
+
+def test_hidden_cut_off_and_wrong_distance_vehicles_are_not_measured():
+  points = [(1, 40., 0.), (2, 20., .8)]
+  assert 1 not in measure(box("car", 40., 0., 1.8, 1.5), box("car", 20., .8, 1.8, 1.5), points=points).sizes()
+  assert not measure(("car", 0., 500., 300., 800.), points=[(1, 12., -4.)]).sizes()
+  assert not measure(box("car", 40., 0., 1.8, 1.5), points=[(1, 80., 0.)]).sizes()
+
+
+def test_sizes_are_wanted_until_known_and_forgotten_with_the_track():
+  points = [(1, 40., 0.)]
+  sizes = measure(box("motorcycle", 40., 0., .8, 1.5), points=points)
+  assert sizes.sizes() == {1: (.9, 1.5)} and not sizes.wanted(points) and sizes.wanted([(9, 40., 0.)]) and not sizes.wanted([(9, 5., 0.)])
+  sizes.refresh([], 20.)
+  assert not sizes.known
+
+
+def test_lamps_are_checked_before_vehicles_are_measured():
+  calls = []
+  detector = NS(boxes=lambda image: calls.append("lights") or [], vehicles=lambda image: calls.append("vehicles") or [])
+
+  def now_or_never(function, *args):
+    result = function(*args)
+    return NS(done=lambda: True, result=lambda: result)
+  finder = RoadFinder(detector, now_or_never)
+  dark, lamp = picture(), picture((RED, 800, 200, 14, 0))
+  for i in range(40):
+    finder.update(*lamp, directions(), 10., i * .2, True, [(1, 40., 0.)])
+  assert calls[0] == "lights" and "vehicles" in calls
+  calls.clear()
+  finder.update(*dark, directions(), 10., 100., False, [(1, 40., 0.)])
+  assert not calls  # stands aside while the driving model is behind
 
 
 def test_detector_runs_and_finds_nothing_in_an_empty_picture():
-  from openpilot.starpilot.traffic_lights.detector import LightDetector
-  assert LightDetector(cv2).boxes(np.full((INPUT_HEIGHT, INPUT_WIDTH, 3), 90, dtype=np.uint8)) == []
+  from openpilot.starpilot.traffic_lights.detector import RoadDetector
+  detector, empty = RoadDetector(cv2), np.full((INPUT_HEIGHT, INPUT_WIDTH, 3), 90, dtype=np.uint8)
+  assert detector.boxes(empty) == [] and detector.vehicles(empty) == []
 
 
 def test_finder_runs_only_with_the_simplified_view():
