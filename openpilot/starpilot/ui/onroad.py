@@ -48,7 +48,7 @@ from openpilot.starpilot.ui.onroad_navigation_favorites import NavigationFavorit
 from openpilot.starpilot.ui.presentation import BitmapFonts, FontRole, Profile
 
 
-CameraLayer = Callable[..., None]
+CameraLayer = Callable[..., bool | None]  # True when the simplified view was drawn
 OverlayLayer = Callable[[rl.Rectangle, OnroadState], None]
 PipLayer = Callable[..., bool | None]
 ProjectionControlLayer = Callable[[OnroadState], None]
@@ -504,14 +504,16 @@ class OnroadView:
     rl.draw_rectangle_rec(road, color)
     clip.begin_scissor_mode(stroke, stroke, int(road.width), int(road.height))
     try:
+      simplified = False
       if self.camera_layer is not None and state.camera_available:
-        self.camera_layer(road, state)
+        simplified = self.camera_layer(road, state) is True
       elif self.background_layer is not None:
         self.background_layer(road, state)
-      draw_top_scrim(road)
+      if not simplified:  # the simplified view has its own contrast for the white HUD
+        draw_top_scrim(road)
       if not self.projection_viewport:
         self._sticker(state, width, height)
-      if state.horizon_layout:
+      if state.horizon_layout and not simplified:
         feather_height = road.height * .46
         horizon.draw_art('bottom-feather.png', rl.Rectangle(road.x, road.y + road.height - feather_height, road.width, feather_height))
       ordered = bool(state.customization.get("widgetOrder", {}).get("large"))

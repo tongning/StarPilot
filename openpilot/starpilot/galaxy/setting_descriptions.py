@@ -157,7 +157,7 @@ DESCRIPTIONS = {
   'ReduceBorderAnimations': 'Plays one sweep per change and keeps the border glow.',
   'DisablePostDriveStats': 'Skip the 15-second drive recap after parking.',
   'DisableBorderAnimations': 'Keeps the gradient without sweeps or glow. Overrides Reduce.',
-  'CameraView': 'Chooses the camera view shown on the driving screen.',
+  'CameraView': 'Chooses the camera view shown on the driving screen. Simplified draws the road and vehicles ahead instead, on the comma 3X only.',
   'DeveloperSidebar': 'Shows live developer metrics on the right of the Big driving screen. Off gives that space back to the road view.',
   'DriverCamera': 'Shows the driver camera while reversing.',
   'StockConfidenceBallWidget': 'Uses StarPilot driving widgets in place of the stock confidence ball.',

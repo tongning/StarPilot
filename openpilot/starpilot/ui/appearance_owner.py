@@ -9,8 +9,9 @@ from openpilot.starpilot.car.brake_lights import detected_vehicle
 from openpilot.starpilot.saved_document import commit_exact
 from openpilot.starpilot.saved_source import read_saved
 from openpilot.starpilot.ui.onroad_customization import MAX_BYTES, PARAM_KEY, decode_document, default_document
-from openpilot.starpilot.ui.appearance_preferences import (CAMERA_LABELS, DEFAULTS, LEAD_INFO_LABELS, MAX_RAW_BYTES,
-                                                          RETIRED_DISPLAY_KEYS, read_camera_view, read_lead_info, read_visibility)
+from openpilot.starpilot.ui.appearance_preferences import (CAMERA_LABELS, CameraViewChoice, DEFAULTS, DRIVING_VIEW_LABELS, LEAD_INFO_LABELS,
+                                                          MAX_RAW_BYTES, RETIRED_DISPLAY_KEYS, SIMPLIFIED_LABEL, read_camera_view,
+                                                          read_lead_info, read_visibility)
 from openpilot.starpilot.ui.feature_settings_state import FeatureRow, FeatureSettingsRequest, FeatureSettingsState, SettingLevel
 from openpilot.starpilot.ui.presentation import Profile
 
@@ -59,14 +60,23 @@ class AppearanceOwner:
     if profile == Profile.COMPACT and include_large:
       keys = ("DeveloperSidebar", *keys)
     rows = []
+    saved_camera = read_camera_view(self.params)
+    camera_valid = saved_camera.value is not None and saved_camera.readable
+    simplified = saved_camera.value == CameraViewChoice.SIMPLIFIED
     if profile == Profile.COMPACT:
-      saved_camera = read_camera_view(self.params)
-      camera_valid = saved_camera.value is not None and saved_camera.readable
-      rows.append(FeatureRow("CameraView", "Camera View",
-                             CAMERA_LABELS[saved_camera.value] if camera_valid else "Invalid saved choice",
-                             source=saved_camera.raw, choices=CAMERA_LABELS, available=parked and saved_camera.readable,
-                             reason="" if camera_valid else "Saved choice cannot be read" if not saved_camera.readable else "Choose Standard to repair",
-                             repair_value="Standard" if saved_camera.readable and not camera_valid else ""))
+      # The small screen has no simplified view, so it shows Standard. Galaxy edits both screens from this list.
+      choices = (*CAMERA_LABELS, SIMPLIFIED_LABEL) if include_large else CAMERA_LABELS
+      shown = SIMPLIFIED_LABEL if simplified and include_large else "Standard" if simplified else \
+        CAMERA_LABELS[saved_camera.value] if camera_valid else "Invalid saved choice"
+      label, hint = "Camera View", "Simplified works on the comma 3X screen only" if include_large else ""
+    else:
+      choices = DRIVING_VIEW_LABELS
+      shown = DRIVING_VIEW_LABELS[simplified] if camera_valid else "Invalid saved choice"
+      label, hint = "Driving View", "Simplified draws the road and the vehicles ahead instead of the camera. It cannot show cars beside or behind you"
+    repair = choices[0] if profile == Profile.LARGE else "Standard"
+    rows.append(FeatureRow("CameraView", label, shown, source=saved_camera.raw, choices=choices, available=parked and saved_camera.readable,
+                           reason=hint if camera_valid else "Saved choice cannot be read" if not saved_camera.readable else f"Choose {repair} to repair",
+                           repair_value=repair if saved_camera.readable and not camera_valid else ""))
     wheel = self._wheel_settings()
     for key in keys:
       if key in ("ShowBrakeStatus", "WheelBrakeLights"):
@@ -109,7 +119,7 @@ class AppearanceOwner:
                              available=parked and saved.readable, reason=reason, repair_value=repair))
     defaults = {key: ('On' if (not value if key in ('HideLeadMarker', 'StockConfidenceBallWidget') else value) else 'Off')
                 for key, value in DEFAULTS.items()}
-    defaults.update(CameraView='Standard', LeadInfo='Off')
+    defaults.update(CameraView='Standard' if profile == Profile.COMPACT else DRIVING_VIEW_LABELS[0], LeadInfo='Off')
     rows = tuple(replace(row, default_value=defaults[row.key]) if row.key in defaults else row for row in rows)
     raw, document = self._motion_source()
     # Galaxy edits this same switch in its per-screen widget editor.
@@ -238,8 +248,10 @@ class AppearanceOwner:
       return self._save_wheel_feedback(request)
     if request.key == "LeadInfo":
       return self._save_lead_info(request)
-    if request.key == "CameraView" and request.value in CAMERA_LABELS:
-      raw = str(CAMERA_LABELS.index(request.value)).encode()
+    if request.key == "CameraView" and request.value in (*CAMERA_LABELS, *DRIVING_VIEW_LABELS):
+      view = (CameraViewChoice.SIMPLIFIED if request.value == SIMPLIFIED_LABEL else CameraViewChoice.STANDARD if request.value == DRIVING_VIEW_LABELS[0]
+              else CAMERA_LABELS.index(request.value))
+      raw = str(int(view)).encode()
       max_bytes = 8
     elif request.key in DEFAULTS and request.key not in RETIRED_DISPLAY_KEYS and request.value in ("Off", "On"):
       desired = (request.value != "On") if request.key in ("HideLeadMarker", "StockConfidenceBallWidget") else request.value == "On"

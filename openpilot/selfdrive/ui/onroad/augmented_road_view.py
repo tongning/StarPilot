@@ -11,8 +11,10 @@ from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
 from openpilot.starpilot.ui.path_markers import PathMarkerInput
+from openpilot.starpilot.ui.simplified_road import SimplifiedRoad
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.common.swaglog import cloudlog
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 
@@ -21,7 +23,7 @@ CALIBRATED = log.ExtrinsicsCalibration.Status.calibrated
 NARROW_ROAD_CAM = VisionStreamType.VISION_STREAM_NARROW_ROAD
 WIDE_CAM = VisionStreamType.VISION_STREAM_WIDE_ROAD
 DRIVER_CAM = VisionStreamType.VISION_STREAM_CABIN
-CAMERA_VIEW_AUTO, CAMERA_VIEW_DRIVER, CAMERA_VIEW_STANDARD, CAMERA_VIEW_WIDE, CAMERA_VIEW_NONE = range(5)
+CAMERA_VIEW_AUTO, CAMERA_VIEW_DRIVER, CAMERA_VIEW_STANDARD, CAMERA_VIEW_WIDE, CAMERA_VIEW_NONE, CAMERA_VIEW_SIMPLIFIED = range(6)
 DEFAULT_DEVICE_CAMERA = DEVICE_CAMERAS["tici", "ar0231"]
 
 BORDER_COLORS = {
@@ -50,25 +52,45 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    self._simplified_road: SimplifiedRoad | None = None
+    self._simplified_failed_frame: int | None = None
+
+  def _render_simplified(self, rect: rl.Rectangle, road_style: dict | None, markers: PathMarkerInput | None) -> bool:
+    """Draw the simplified view, or return False to show the camera for the rest of a drive after any failure."""
+    if self._simplified_failed_frame == ui_state.started_frame:
+      return False
+    try:
+      if self._simplified_road is None:
+        self._simplified_road = SimplifiedRoad()
+      self._simplified_road.render(rect, markers, blind_sides=(road_style or {}).get("blindSpotSides", (False, False)))
+      return True
+    except Exception:
+      cloudlog.exception("simplified driving view failed")
+      self._simplified_road, self._simplified_failed_frame = None, ui_state.started_frame
+      return False
 
   def render_camera_model_layer(self, rect: rl.Rectangle, *, camera_view: int = CAMERA_VIEW_AUTO,
                                 reverse_driver: bool = False, road_style: dict | None = None,
-                                markers: PathMarkerInput | None = None, poll_camera: bool = True) -> None:
-    """Draw the existing calibrated camera/model without stock HUD or alert."""
+                                markers: PathMarkerInput | None = None, poll_camera: bool = True) -> bool:
+    """Draw the existing calibrated camera/model without stock HUD or alert. True if the simplified view was drawn instead."""
     if not ui_state.started and ui_state.replay_clock is None:
-      return
+      return False
+    if camera_view == CAMERA_VIEW_SIMPLIFIED:
+      if not reverse_driver and gui_app.measure_frame_phase("model", self._render_simplified, rect, road_style, markers):
+        return True
+      camera_view = CAMERA_VIEW_AUTO
     if poll_camera and (camera_view == CAMERA_VIEW_DRIVER or reverse_driver):
       self._ensure_connection()
     target = self._switch_stream_if_needed(ui_state.sm, camera_view, reverse_driver)
     if target is None:
       rl.draw_rectangle_rec(rect, rl.BLACK)
-      return
+      return False
     driver_transition = DRIVER_CAM in (self.stream_type, target, self._target_stream_type)
     if poll_camera and self._switching and driver_transition:
       self._handle_switch()
     if (target == DRIVER_CAM and DRIVER_CAM not in self.available_streams) or (driver_transition and self.stream_type != target):
       rl.draw_rectangle_rec(rect, rl.BLACK)
-      return
+      return False
     self._update_calibration()
     self._content_rect = rect
     style = road_style or {}
@@ -78,6 +100,7 @@ class AugmentedRoadView(CameraView):
     gui_app.measure_frame_phase("camera", CameraView._render, self, rect, poll_camera=poll_camera)
     if target != DRIVER_CAM:
       gui_app.measure_frame_phase("model", self.model_renderer.render_with_markers, rect, markers)
+    return False
 
   def render_model_source_layer(self, rect: rl.Rectangle, *, show_long_indicator: bool | None = False) -> None:
     self._hud_renderer._draw_model_source(rect)

@@ -17,9 +17,12 @@ class CameraViewChoice(IntEnum):
   STANDARD = 2
   WIDE = 3
   NONE = 4
+  SIMPLIFIED = 5  # comma 3X screen only; the small screen shows Standard instead
 
 
 CAMERA_LABELS = ("Auto", "Driver", "Standard", "Wide", "None")
+SIMPLIFIED_LABEL = "Simplified"
+DRIVING_VIEW_LABELS = ("Camera", SIMPLIFIED_LABEL)  # the large screen picks its own camera
 
 
 class LeadInfoMode(IntEnum):
@@ -69,7 +72,7 @@ def read_camera_view(params: Any) -> SavedCameraView:
   if raw is None:
     return SavedCameraView(None, CameraViewChoice.STANDARD, True)
   try:
-    if raw not in (b"0", b"1", b"2", b"3", b"4"):
+    if raw not in (b"0", b"1", b"2", b"3", b"4", b"5"):
       raise ValueError("Invalid camera choice")
     return SavedCameraView(raw, CameraViewChoice(int(raw)), True)
   except (TypeError, ValueError):

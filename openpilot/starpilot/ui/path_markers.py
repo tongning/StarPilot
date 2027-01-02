@@ -47,6 +47,7 @@ class PathMarkerInput:
   metric: bool | None = None
   lateral_active: bool = False
   stop_committed: bool = False
+  stop_sign_ns: int = 0  # when the camera last confirmed a stop sign; simplified view only
 
 
 def path_markers(state) -> PathMarkerInput:
@@ -56,7 +57,7 @@ def path_markers(state) -> PathMarkerInput:
     return PathMarkerInput()
   indicator = bool(appearance.show_lead_indicator and state.lead_indicator_source_fresh)
   return PathMarkerInput(indicator=indicator, info_mode=int(appearance.lead_info_mode), metric=appearance.lead_info_metric,
-                         lateral_active=bool(state.lateral_active),
+                         lateral_active=bool(state.lateral_active), stop_sign_ns=int(getattr(state, 'stop_sign_observed_ns', 0)),
                          stop_committed=indicator and (stop_active(state) or bool(state.force_stop)))
 
 

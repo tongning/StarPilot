@@ -1,0 +1,495 @@
+"""A simplified driving view drawn instead of the camera picture, with a light and a dark version.
+
+It shows only what the comma knows: the road and path from the driving model and the vehicles ahead from the radar and
+camera. Nothing senses the space beside and behind the car, so that space is fogged and never drawn as empty road.
+"""
+from functools import lru_cache
+import math
+import time
+
+import numpy as np
+
+from openpilot.cereal import messaging
+from openpilot.common.constants import CV
+from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
+from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
+from openpilot.starpilot.ui.path_markers import PathMarkerInput, StopPoint
+from openpilot.starpilot.ui.raylib import draw_triangle_strip, rl
+from openpilot.starpilot.ui.simplified_scene import StopNotice, StopNotices, Theme, VEHICLE_LENGTH, Vehicle, VehicleTracker
+from openpilot.system.ui.lib.application import FONT_SCALE, FontWeight, gui_app
+from openpilot.system.ui.lib.text_measure import measure_text_cached
+
+MODEL_MAX_AGE_NS = 500_000_000
+RADAR_MAX_AGE_NS = 300_000_000
+DRAW_DISTANCE = 110.0  # m
+
+# Viewpoint above and behind the car. Lengths are in meters, FOCAL and CENTER_Y in screen heights.
+EYE_BACK, EYE_UP, EYE_PITCH = 13.0, 7.0, math.radians(18.0)
+FOCAL, CENTER_Y = 1.03, .525
+HORIZON = CENTER_Y - FOCAL * math.tan(EYE_PITCH)
+
+EGO_CENTER = -1.0  # m, the middle of this car relative to its camera
+EGO_FRONT = 1.6
+PATH_HALF_WIDTH = .85
+LANE_HALF_WIDTH = 1.8
+LINE_HALF_WIDTH = .07
+EDGE_STD_MAX = 1.2  # m, hide road edges the model is unsure of
+LINE_PROB_MIN = .15
+SEEN_FROM, SEEN_FULL = 1.0, 11.0  # m ahead of the camera over which the radar comes to cover the next lanes
+PATH_BANDS = 12
+TICK_SPACING = 14.0  # m between the faint marks that show speed
+
+# (light, dark)
+COLORS = {
+  "sky": ((224, 229, 236), (19, 22, 28)),
+  # White speed and icons sit on these two, so the light version keeps them deep enough to read.
+  "zenith": ((84, 100, 126), (6, 7, 10)),
+  "unknown": ((98, 112, 134), (6, 7, 9)),
+  "ground": ((206, 211, 217), (17, 19, 24)),
+  "road": ((243, 245, 247), (33, 36, 42)),
+  "tick": ((234, 237, 240), (39, 42, 49)),
+  "line": ((134, 141, 150), (150, 158, 170)),
+  "edge": ((160, 166, 174), (92, 99, 110)),
+  "path": ((36, 104, 246), (52, 122, 255)),
+  "idle": ((172, 178, 187), (84, 91, 102)),
+  "car": ((150, 156, 165), (116, 123, 134)),
+  "lead": ((96, 104, 116), (168, 176, 188)),
+  "glass": ((52, 58, 68), (28, 32, 39)),
+  "ego": ((34, 84, 214), (56, 112, 240)),
+  "shadow": ((60, 68, 80), (0, 0, 0)),
+  "stop": ((222, 40, 52), (240, 62, 70)),
+  "plan": ((214, 128, 10), (255, 176, 46)),
+  "blind": ((219, 41, 56), (219, 41, 56)),
+}
+LAMP_ON, LAMP_OFF = (255, 34, 34), (128, 30, 34)
+
+
+def _car_mesh():
+  """A plain sedan: corner points, then faces as (corner indexes, brightness, material)."""
+  points: list[tuple[float, float, float]] = []
+  faces: list[tuple[tuple[int, int, int, int], float, str]] = []
+
+  def loft(sections, roof, side, cap, material):
+    """sections: (x, half width, bottom, top), rear to front."""
+    base = len(points)
+    for x, half, low, high in sections:
+      points.extend(((x, -half, low), (x, half, low), (x, half, high), (x, -half, high)))
+    for i in range(len(sections) - 1):
+      a, b = base + 4 * i, base + 4 * (i + 1)
+      faces.append(((a + 3, a + 2, b + 2, b + 3), roof[i], material[0][i]))
+      faces.append(((a, a + 3, b + 3, b), side, material[1]))
+      faces.append(((a + 1, b + 1, b + 2, a + 2), side, material[1]))
+    faces.append(((base, base + 1, base + 2, base + 3), cap, material[2]))
+
+  loft(((-2.38, .80, .32, .84), (-2.25, .90, .24, .98), (-1.2, .925, .2, 1.0), (1.0, .925, .2, .96), (2.0, .88, .22, .80), (2.35, .74, .3, .62)),
+       (1.0, 1.06, 1.0, 1.0, .95), .74, .80, (("paint",) * 5, "paint", "paint"))
+  loft(((-1.85, .74, .99, 1.0), (-.95, .60, 1.0, 1.40), (.10, .60, 1.0, 1.43), (1.15, .74, .95, .97)),
+       (1.0, 1.16, 1.0), .9, .9, (("glass", "paint", "glass"), "glass", "paint"))
+  for side in (-1, 1):
+    base = len(points)
+    inner, outer = (.46, .84) if side > 0 else (-.84, -.46)
+    points.extend(((-2.39, inner, .66), (-2.39, outer, .66), (-2.39, outer, .80), (-2.39, inner, .80)))
+    faces.append(((base, base + 1, base + 2, base + 3), 1.0, "lamp"))
+  return np.array(points, dtype=np.float32), faces
+
+
+CAR_POINTS, CAR_FACES = _car_mesh()
+SHADOW_BASE = len(CAR_POINTS)
+SHADOW = [(x * 2.55 * grow, y * 1.06 * grow, 0.0) for grow in (1.10, 1.0) for x, y in ((1, -1), (-1, -1), (1, 1), (-1, 1))]  # two triangle strips
+MESH = np.concatenate((CAR_POINTS, np.array(SHADOW, dtype=np.float32)))
+FACE_STRIPS = np.array([face[0] for face in CAR_FACES])[:, [0, 1, 3, 2]]  # corner order of a triangle strip
+DETAIL_DISTANCE = 45.0  # m, farther cars skip the sides of the body
+FACE_KEEP = [material != "paint" or brightness != .74 for _, brightness, material in CAR_FACES]
+
+
+FOG_X = np.concatenate(([-6.0, -4.0, -2.0], np.linspace(SEEN_FROM - 1.5, SEEN_FULL, 24))).astype(np.float32)
+FOG_ALPHA = [float(t * t * (3 - 2 * t)) for t in np.clip((SEEN_FULL - (FOG_X[:-1] + FOG_X[1:]) / 2) / (SEEN_FULL + 2.0), 0.0, 1.0)]
+
+
+class View:
+  """Flat-road projection from car coordinates to the screen."""
+  def __init__(self, rect: rl.Rectangle):
+    self.x, self.y, self.width, self.height = rect.x, rect.y, rect.width, rect.height
+    self.focal = FOCAL * rect.height
+    self.cx, self.cy = rect.x + rect.width / 2, rect.y + CENTER_Y * rect.height
+    self.cos, self.sin = math.cos(EYE_PITCH), math.sin(EYE_PITCH)
+
+  def points(self, x: np.ndarray, y, z=0.0) -> np.ndarray:
+    return self.project(x, y, z)[0]
+
+  def project(self, x: np.ndarray, y, z=0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Screen points and their depth. Depth at or below zero is behind the viewpoint."""
+    ahead, up = x + EYE_BACK, z - EYE_UP
+    depth = ahead * self.cos - up * self.sin
+    scale = self.focal / np.maximum(depth, .1)
+    screen = np.empty((len(x), 2), dtype=np.float32)
+    screen[:, 0] = self.cx + y * scale
+    screen[:, 1] = self.cy - (ahead * self.sin + up * self.cos) * scale
+    return screen, depth
+
+
+@lru_cache(maxsize=2048)
+def _color(name: str, dark: int, alpha: int, shade: float) -> rl.Color:
+  light, night = COLORS[name]
+  return rl.Color(*(int(min(255, max(0, (a + (b - a) * dark / 50) * shade))) for a, b in zip(light, night, strict=True)), alpha)
+
+
+def mix(name: str, dark: float, alpha: float = 1.0, shade: float = 1.0) -> rl.Color:
+  # Rounded so a frame reuses a few hundred colors instead of building each one again.
+  return _color(name, round(dark * 50), 5 * round(51 * min(1.0, max(0.0, alpha))), shade)
+
+
+@lru_cache(maxsize=256)
+def _lamp(on: bool, alpha: int) -> rl.Color:
+  return rl.Color(*(LAMP_ON if on else LAMP_OFF), alpha)
+
+
+def convex(points: np.ndarray, color: rl.Color) -> None:
+  """Fill a small convex polygon whichever way it is wound."""
+  if color.a == 0 or len(points) < 3:
+    return
+  nxt = np.roll(points, -1, axis=0)
+  if float(np.sum(points[:, 0] * nxt[:, 1] - nxt[:, 0] * points[:, 1])) > 0:  # raylib culls this winding
+    points = points[::-1]
+  order, low, high = [0], 1, len(points) - 1
+  while low <= high:
+    order.append(low)
+    if high > low:
+      order.append(high)
+    low, high = low + 1, high - 1
+  draw_triangle_strip(np.ascontiguousarray(points[order], dtype=np.float32), len(points), color)
+
+
+def ribbon(left: np.ndarray, right: np.ndarray, color: rl.Color) -> None:
+  """Fill between two screen curves that run away from the car."""
+  if color.a == 0 or len(left) < 2:
+    return
+  strip = np.empty((2 * len(left), 2), dtype=np.float32)
+  strip[0::2], strip[1::2] = left, right
+  draw_triangle_strip(strip, len(strip), color)
+
+
+class Line:
+  """One model polyline, sampled at the distances the view draws."""
+  GRID = np.concatenate((np.arange(-6., 12., 1.), np.arange(12., 40., 2.), np.arange(40., DRAW_DISTANCE + 1, 5.))).astype(np.float32)
+
+  def __init__(self, line):
+    x, y = np.array(line.x, dtype=np.float32), np.array(line.y, dtype=np.float32)
+    self.valid = len(x) > 1 and len(x) == len(y) and bool(np.isfinite(x).all() and np.isfinite(y).all())
+    if self.valid:
+      self.y = np.interp(self.GRID, x, y).astype(np.float32)
+      self.end = float(x[-1])
+
+  def at(self, x: float) -> float:
+    return float(np.interp(x, self.GRID, self.y))
+
+
+class Scene:
+  """The parts of one modelV2 message the view uses, copied so drawing never depends on a later message."""
+  def __init__(self, model):
+    self.path = Line(model.position)
+    self.lines = [Line(line) for line in model.laneLines][:4]
+    self.probs = list(model.laneLineProbs)[:4]
+    self.edges = [Line(line) for line in model.roadEdges][:2]
+    self.edge_stds = list(model.roadEdgeStds)[:2]
+    self.valid = self.path.valid
+
+  def edge(self, side: int) -> Line | None:
+    return self.edges[side] if side < len(self.edges) and self.edges[side].valid and self.edge_stds[side] < EDGE_STD_MAX else None
+
+  def line(self, index: int) -> Line | None:
+    return self.lines[index] if index < len(self.lines) and self.lines[index].valid and self.probs[index] > LINE_PROB_MIN else None
+
+
+class SimplifiedRoad:
+  def __init__(self, tracks_source=None, clock=time.monotonic):
+    self._tracks_source, self._clock = tracks_source, clock
+    self.tracker, self.theme, self.notices = VehicleTracker(), Theme(), StopNotices()
+    self.stop_point = StopPoint()
+    self.scene: Scene | None = None
+    self._model_frame = self._drive_frame = -1
+    self._last: float | None = None
+    self._traveled = 0.0
+    self._active = FirstOrderFilter(0.0, .2, 1 / gui_app.target_fps)
+    self._notice: StopNotice | None = None
+    self._notice_alpha = 0.0
+
+  # ---- inputs ----
+
+  def _radar(self, now_ns: int):
+    """The newest radar points, or None when there is no new message. The socket opens only while this view is used."""
+    if self._tracks_source is None:
+      socket = messaging.sub_sock("radarTracks", conflate=True)
+      self._tracks_source = lambda: messaging.recv_one_or_none(socket)
+    event = self._tracks_source()
+    if event is None or not event.valid or not 0 <= now_ns - event.logMonoTime < RADAR_MAX_AGE_NS:
+      return None
+    return [(point.trackId, point.dRel, point.yRel, point.vRel) for point in event.radarTracks.points]
+
+  @staticmethod
+  def _fresh(sm, service: str, now_ns: int, max_age_ns: int = MODEL_MAX_AGE_NS):
+    if not sm.seen[service] or not sm.valid[service] or sm.recv_frame[service] < ui_state.started_frame:
+      return None
+    return sm[service] if 0 <= now_ns - sm.logMonoTime[service] < max_age_ns else None
+
+  def _episode(self, sm, now_ns: int) -> int:
+    plan, companion = self._fresh(sm, "longitudinalPlan", now_ns), self._fresh(sm, "starpilotLongitudinalPlan", now_ns)
+    drive = int(sm["deviceState"].startedMonoTime)
+    if (plan is None or companion is None or companion.version != 1 or
+        not 0 < drive == companion.driveStartMonoTime < companion.forceStopEpisodeMonoTime <= companion.sourcePlanMonoTime):
+      return 0
+    return int(companion.forceStopEpisodeMonoTime)
+
+  def _update(self, markers: PathMarkerInput | None, now_ns: int) -> tuple[list[Vehicle], float]:
+    sm, now = ui_state.sm, self._clock()
+    dt = min(max(now - self._last, 0.0), .25) if self._last is not None else 0.0
+    self._last = now
+    if self._drive_frame != ui_state.started_frame:
+      self._drive_frame, self._model_frame, self.scene = ui_state.started_frame, -1, None
+      self.tracker.reset()
+      self.theme.reset()
+      self.notices.reset()
+      self.stop_point = StopPoint()
+      self._notice, self._notice_alpha = None, 0.0
+    car = self._fresh(sm, "carState", now_ns)
+    v_ego = max(0.0, float(car.vEgo)) if car is not None and math.isfinite(car.vEgo) else 0.0
+    self._traveled = (self._traveled + v_ego * dt) % (TICK_SPACING * 2)
+
+    model = self._fresh(sm, "modelV2", now_ns)
+    new_model = model is not None and sm.recv_frame["modelV2"] != self._model_frame
+    if model is None:
+      self.scene = None
+    elif new_model:
+      self._model_frame, self.scene = sm.recv_frame["modelV2"], Scene(model)
+
+    lead = None
+    if model is not None and len(model.leadsV3):
+      first = model.leadsV3[0]  # the later entries are this car's future, not other cars
+      if len(first.x) and len(first.y) and len(first.v):
+        lead = (float(first.x[0]), float(first.y[0]), float(first.v[0]), float(first.prob))
+    points = self._radar(now_ns)
+    if points is not None or new_model and lead is not None and not self.tracker.tracks:
+      self.tracker.observe(points or [], lead, v_ego, now)
+    vehicles = self.tracker.step(v_ego, dt, now)
+    for vehicle in vehicles:
+      vehicle.lead = False
+    followed = [v for v in vehicles if self.scene is not None and self.scene.valid and v.alpha > .5 and abs(v.y - self.scene.path.at(v.x)) < 1.5]
+    if followed:
+      followed[-1].lead = True
+
+    control = self._fresh(sm, "carControl", now_ns)
+    long_active = control is not None and control.longActive
+    lateral = markers is not None and markers.lateral_active or control is not None and control.latActive
+    self._active.update(float(lateral or long_active or ui_state.status == UIStatus.ENGAGED))
+
+    planned = path_end = None
+    if model is not None and self.scene is not None and self.scene.valid:
+      visible = self.stop_point.update(model, new_model, v_ego, [v.x for v in followed])
+      plan = self._fresh(sm, "longitudinalPlan", now_ns)
+      following = plan is not None and str(plan.longitudinalPlanSource).startswith("lead")
+      planned = self.stop_point.d if visible and not following else None
+      path_end = self.scene.path.end
+    sign_ns = markers.stop_sign_ns if markers is not None else 0
+    notice = self.notices.update(v_ego=v_ego, dt=dt, now=now, sign_seen=0 < sign_ns <= now_ns and now_ns - sign_ns < 1_500_000_000,
+                                 episode=self._episode(sm, now_ns), path_end=path_end, planned=planned,
+                                 active=long_active and v_ego > .3)
+    if notice is not None:
+      self._notice, self._notice_alpha = notice, min(1.0, self._notice_alpha + dt / .15)
+    else:
+      self._notice_alpha = max(0.0, self._notice_alpha - dt / .3)
+      if self._notice_alpha == 0:
+        self._notice = None
+
+    braking = car is not None and (car.brakePressed or long_active and control.actuators.accel < -.3)
+    return vehicles, self.theme.update(ui_state.light_sensor, now, dt), braking
+
+  # ---- drawing ----
+
+  def render(self, rect: rl.Rectangle, markers: PathMarkerInput | None = None, *, blind_sides: tuple[bool, bool] = (False, False)) -> None:
+    vehicles, dark, braking = self._update(markers, ui_state.display_time_ns())
+    view = View(rect)
+    rl.draw_rectangle_rec(rect, mix("ground", dark))
+    scene = self.scene if self.scene is not None and self.scene.valid else None
+    if scene is not None:
+      self._draw_road(view, scene, dark)
+      self._draw_path(view, scene, vehicles, dark)
+    self._draw_unknown(view, scene, dark, blind_sides)
+    # Distance fades into the sky, which also hides the far end of every line.
+    left, top, width, height = int(rect.x), int(rect.y), int(rect.width), int(rect.height)
+    fade_top = int(rect.y + (HORIZON + .05) * rect.height)
+    rl.draw_rectangle_gradient_v(left, top, width, fade_top - top, mix("zenith", dark), mix("sky", dark))
+    rl.draw_rectangle_gradient_v(left, fade_top, width, int(.13 * height), mix("sky", dark), mix("sky", dark, 0.0))
+    # Corners hold the speed, limit and status icons.
+    corner, clear = mix("zenith", dark, .8), mix("zenith", dark, 0.0)
+    wide, tall = .30 * width, .36 * height
+    rl.draw_rectangle_gradient_ex(rl.Rectangle(left, top, wide, tall), corner, clear, clear, clear)
+    rl.draw_rectangle_gradient_ex(rl.Rectangle(left + width - wide, top, wide, tall), clear, clear, clear, corner)
+    low = int(.17 * height)
+    rl.draw_rectangle_gradient_v(left, top + height - low, width, low, mix("unknown", dark, 0.0), mix("unknown", dark, .85))
+    if scene is not None and self._notice is not None:
+      self._draw_stop_line(view, scene, self._notice, dark)
+    cars = []
+    for vehicle in vehicles:
+      center, heading = vehicle.x + VEHICLE_LENGTH / 2, 0.0
+      if scene is not None:
+        heading = math.atan2(scene.path.at(center + 3) - scene.path.at(center - 3), 6.0)
+      far = min(1.0, max(0.0, (DRAW_DISTANCE + 10 - vehicle.x) / 30))
+      cars.append((center, vehicle.y, heading, "lead" if vehicle.lead else "car", vehicle.alpha * far, False))
+    self._draw_cars(view, [*cars, (EGO_CENTER, 0.0, 0.0, "ego", 1.0, braking)], dark)
+    if scene is not None and self._notice is not None:
+      self._draw_notice(view, self._notice, dark)
+
+  @staticmethod
+  def _ribbons(view: View, items: list[tuple[np.ndarray, np.ndarray, np.ndarray, rl.Color]]) -> None:
+    """Draw (x, left y, right y, color) ribbons, projecting all of their points together."""
+    if not items:
+      return
+    screen = view.points(np.concatenate([x for x, _, _, _ in items for _ in range(2)]), np.concatenate([y for _, l, r, _ in items for y in (l, r)]))
+    start = 0
+    for x, _, _, color in items:
+      count = len(x)
+      ribbon(screen[start:start + count], screen[start + count:start + 2 * count], color)
+      start += 2 * count
+
+  def _draw_road(self, view: View, scene: Scene, dark: float) -> None:
+    left, right = scene.edge(0), scene.edge(1)
+    grid, path = Line.GRID, scene.path.y
+    # Without a believable edge, show the lanes that have lines and nothing beyond them.
+    bounds = []
+    for edge, outer, inner, side in ((left, 0, 1, -1), (right, 3, 2, 1)):
+      line = edge or scene.line(outer) or scene.line(inner)
+      bounds.append(line.y if line is not None else path + side * LANE_HALF_WIDTH)
+    items = [(grid, bounds[0], bounds[1], mix("road", dark))]
+    starts = np.arange(-self._traveled % TICK_SPACING - TICK_SPACING, 70.0, TICK_SPACING)
+    ticks = np.stack((np.maximum(starts, -6.0), np.maximum(starts + TICK_SPACING / 2, -5.9)), axis=1).astype(np.float32)
+    sides = [np.interp(ticks, grid, side).astype(np.float32) for side in bounds]
+    for i, x in enumerate(ticks):
+      items.append((x, sides[0][i], sides[1][i], mix("tick", dark, 1.0 - max(0.0, float(x[0])) / 75)))
+    for edge in (left, right):
+      if edge is not None:
+        items.append((grid, edge.y - .09, edge.y + .09, mix("edge", dark)))
+    for index in range(4):
+      if (line := scene.line(index)) is not None:
+        items.append((grid, line.y - LINE_HALF_WIDTH, line.y + LINE_HALF_WIDTH, mix("line", dark, .35 + .65 * min(1.0, scene.probs[index]))))
+    self._ribbons(view, items)
+
+  def _draw_path(self, view: View, scene: Scene, vehicles: list[Vehicle], dark: float) -> None:
+    end = min(scene.path.end, 90.0)
+    for vehicle in vehicles:
+      if vehicle.lead:
+        end = min(end, vehicle.x - 2.0)
+    if self._notice is not None and self._notice.committed:
+      end = min(end, self._notice.distance)
+    active = self._active.x
+    x = np.linspace(EGO_FRONT, max(EGO_FRONT + .5, end), 2 * PATH_BANDS + 1, dtype=np.float32)
+    y = np.interp(x, Line.GRID, scene.path.y).astype(np.float32)
+    screen = view.points(np.concatenate((x, x)), np.concatenate((y - PATH_HALF_WIDTH, y + PATH_HALF_WIDTH)))
+    left, right = screen[:len(x)], screen[len(x):]
+    for name, alpha in (("idle", .45 * (1 - active)), ("path", .95 * active)):
+      if alpha > .01:
+        for i in range(PATH_BANDS):
+          ribbon(left[2 * i:2 * i + 3], right[2 * i:2 * i + 3], mix(name, dark, alpha * (1.0 - .4 * i / PATH_BANDS)))
+
+  def _draw_unknown(self, view: View, scene: Scene | None, dark: float, blind_sides: tuple[bool, bool]) -> None:
+    """Fog the space beside and behind the car, where nothing can see. A reported blind spot is shown in red."""
+    curves = []
+    for side, occupied in zip((-1, 1), blind_sides, strict=True):
+      line = None if scene is None else scene.line(1 if side < 0 else 2)
+      near = (np.interp(FOG_X, Line.GRID, line.y) if line is not None else np.full(len(FOG_X), side * LANE_HALF_WIDTH)) + side * LINE_HALF_WIDTH
+      far = near + side * (3.4 if occupied else 30.0)
+      curves += [far, near] if side < 0 else [near, far]
+    count = len(FOG_X)
+    screen = view.points(np.tile(FOG_X, 4), np.concatenate(curves).astype(np.float32))
+    for base, occupied in zip((0, 2 * count), blind_sides, strict=True):
+      name, strength = ("blind", .6) if occupied else ("unknown", .95)
+      for i, alpha in enumerate(FOG_ALPHA):
+        first = base + i
+        ribbon(screen[first:first + 2], screen[first + count:first + count + 2], mix(name, dark, strength * alpha))
+
+  def _draw_cars(self, view: View, cars: list[tuple[float, float, float, str, float, bool]], dark: float) -> None:
+    """cars: (center x, y, heading, color, alpha, brake lights), farthest first."""
+    cars = [car for car in cars if car[4] > .01 and car[0] > -4]
+    if not cars:
+      return
+    place = np.array([car[:3] for car in cars], dtype=np.float32)
+    c, s = np.cos(place[:, 2:3]), np.sin(place[:, 2:3])
+    bx, by = MESH[:, 0], MESH[:, 1]
+    x, y = place[:, :1] + bx * c - by * s, place[:, 1:2] + bx * s + by * c
+    count = len(MESH)
+    screen, depth = view.project(x.ravel(), y.ravel(), np.tile(MESH[:, 2], len(cars)))
+    screen, depth = screen.reshape(-1, count, 2), depth.reshape(-1, count)
+    strips = screen[:, FACE_STRIPS]  # car, face, corner, xy
+    a, b = strips[:, :, 3] - strips[:, :, 0], strips[:, :, 2] - strips[:, :, 1]  # the two diagonals
+    facing = a[:, :, 0] * b[:, :, 1] - a[:, :, 1] * b[:, :, 0] < 0  # also the winding raylib draws
+    order = np.argsort(-depth[:, FACE_STRIPS].mean(axis=2), axis=1, kind="stable")
+    for index, (far, _, _, name, alpha, braking) in enumerate(cars):
+      for face, strength in ((0, .16), (1, .28)):
+        draw_triangle_strip(screen[index, SHADOW_BASE + 4 * face:SHADOW_BASE + 4 * face + 4], 4, mix("shadow", dark, strength * alpha))
+      visible, quads, simple = facing[index], strips[index], far > DETAIL_DISTANCE
+      for face in order[index]:
+        if not visible[face] or simple and not FACE_KEEP[face]:
+          continue
+        _, shade, material = CAR_FACES[face]
+        if material == "lamp":
+          color = _lamp(braking, 5 * round(51 * alpha))
+        else:
+          color = mix("glass" if material == "glass" else name, dark, alpha, shade)
+        draw_triangle_strip(quads[face], 4, color)
+
+  def _stop_edges(self, scene: Scene, x: float) -> tuple[float, float]:
+    path = scene.path.at(x)
+    left, right = scene.line(1), scene.line(2)
+    return (left.at(x) if left is not None and scene.probs[1] > .5 else path - LANE_HALF_WIDTH,
+            right.at(x) if right is not None and scene.probs[2] > .5 else path + LANE_HALF_WIDTH)
+
+  def _draw_stop_line(self, view: View, scene: Scene, notice: StopNotice, dark: float) -> None:
+    x = min(notice.distance, 95.0)
+    left, right = self._stop_edges(scene, x)
+    corners = view.project(np.array([x, x, x + .8, x + .8]), np.array([left, right, right, left]))[0]
+    thin = 9.0 - float(corners[0, 1] - corners[3, 1])
+    if thin > 0:  # never thinner than this on screen
+      corners[:2, 1] += thin / 2
+      corners[2:, 1] -= thin / 2
+    convex(corners, mix("stop" if notice.committed else "plan", dark, self._notice_alpha))
+
+  def _draw_notice(self, view: View, notice: StopNotice, dark: float) -> None:
+    """A label in the sky, always in the same place, so it never covers traffic."""
+    text = ("Stopping" if notice.committed else "Planning to stop") + (": stop sign" if notice.sign else ": light or sign")
+    ahead = max(0.0, notice.distance - RADAR_TO_CAMERA)
+    metric = ui_state.is_metric
+    distance = f"{round(ahead / 5) * 5} m" if metric else f"{round(ahead * CV.METER_TO_FOOT / 10) * 10} ft"
+    bold, medium = gui_app.font(FontWeight.BOLD), gui_app.font(FontWeight.MEDIUM)
+    size, small = 50, 42
+    first, second = measure_text_cached(bold, text, size), measure_text_cached(medium, distance, small)
+    height, icon, pad, gap = 104.0, 72.0, 24.0, 22.0
+    width = pad + icon + gap + first.x + gap + second.x + pad + 8
+    left, top = view.x + (view.width - width) / 2, view.y + .115 * view.height
+    alpha = self._notice_alpha
+    fill = mix("stop" if notice.committed else "plan", dark, .96 * alpha)
+    white = rl.Color(255, 255, 255, int(255 * alpha))
+    ink = white if notice.committed else rl.Color(28, 20, 4, int(255 * alpha))
+    rl.draw_rectangle_rounded(rl.Rectangle(left, top, width, height), .42, 12, fill)
+    center = (left + pad + icon / 2, top + height / 2)
+    if notice.sign:
+      self._octagon(center, icon / 2, ink, fill)
+    else:
+      self._signal(center, icon / 2, ink, fill, alpha)
+    x0 = left + pad + icon + gap
+    rl.draw_text_ex(bold, text, rl.Vector2(x0, top + (height - size * FONT_SCALE) / 2), size, 0, ink)
+    rl.draw_text_ex(medium, distance, rl.Vector2(x0 + first.x + gap, top + (height - small * FONT_SCALE) / 2), small, 0, ink)
+
+  @staticmethod
+  def _octagon(center: tuple[float, float], radius: float, ink: rl.Color, fill: rl.Color) -> None:
+    for scale, color in ((1.0, ink), (.86, fill), (.72, ink)):
+      angles = np.radians(22.5 + 45 * np.arange(8))
+      convex(np.stack((center[0] + radius * scale * np.cos(angles), center[1] + radius * scale * np.sin(angles)), axis=1).astype(np.float32), color)
+    bar = radius * .36
+    rl.draw_rectangle_rec(rl.Rectangle(center[0] - bar, center[1] - radius * .09, 2 * bar, radius * .18), fill)
+
+  @staticmethod
+  def _signal(center: tuple[float, float], radius: float, ink: rl.Color, fill: rl.Color, alpha: float) -> None:
+    rl.draw_rectangle_rounded(rl.Rectangle(center[0] - radius * .5, center[1] - radius, radius, 2 * radius), .45, 8, ink)
+    for row, on in ((-.6, True), (0.0, False), (.6, False)):
+      color = rl.Color(232, 32, 44, int(255 * alpha)) if on else rl.Color(fill.r, fill.g, fill.b, int(90 * alpha))
+      rl.draw_circle_v(rl.Vector2(center[0], center[1] + row * radius), radius * .25, color)

@@ -10,7 +10,7 @@ def selected_camera_stream(choice, *, reverse_driver, current, available, experi
     return None
   if reverse_driver or choice == CameraViewChoice.DRIVER:
     return driver
-  if choice == CameraViewChoice.STANDARD:
+  if choice in (CameraViewChoice.STANDARD, CameraViewChoice.SIMPLIFIED):
     return narrow
   if choice == CameraViewChoice.WIDE:
     return wide if wide in available else narrow

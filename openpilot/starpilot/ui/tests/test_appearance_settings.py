@@ -75,7 +75,7 @@ class AppearanceSettingsTests(unittest.TestCase):
   def test_absent_defaults_are_read_only_and_match_both_views(self):
     self.assertEqual(onroad_appearance(self.params), OnroadAppearance())
     self.assertEqual(tuple(row.key for row in self.owner.snapshot(Profile.LARGE).rows),
-                     ("DeveloperSidebar", "HidePersonalityAlerts", "ShowBrakeStatus", "HideLeadMarker", "LeadInfo",
+                     ("CameraView", "DeveloperSidebar", "HidePersonalityAlerts", "ShowBrakeStatus", "HideLeadMarker", "LeadInfo",
                       "BlindSpotMetrics", "SignalMetrics", "DisablePostDriveStats", "ReduceBorderAnimations", "DisableBorderAnimations",
                       "TurnByTurn:large", "TurnByTurnAutoHide:large", "ReduceMotion"))
     self.assertEqual(tuple(row.key for row in self.owner.snapshot(Profile.COMPACT).rows),
@@ -100,6 +100,24 @@ class AppearanceSettingsTests(unittest.TestCase):
     self.assertEqual(self.row("CameraView", Profile.COMPACT).value, "Standard")
     self.assertEqual(self.row("DriverCamera", Profile.COMPACT).value, "Off")
     self.assertIn("border highlights apply to C4 only", self.owner.snapshot(Profile.LARGE).subtitle)
+
+  def test_simplified_driving_view_is_a_large_screen_choice(self):
+    from openpilot.starpilot.ui.appearance_preferences import CameraViewChoice
+    self.assertEqual((self.row("CameraView").label, self.row("CameraView").value, self.row("CameraView").choices),
+                     ("Driving View", "Camera", ("Camera", "Simplified")))
+    request = row_change(self.row("CameraView"))
+    assert request is not None
+    self.assertTrue(self.owner.apply(request))
+    self.assertEqual(Path(self.params.get_param_path("CameraView")).read_bytes(), b"5")
+    self.assertEqual(onroad_appearance(self.params).camera_view, CameraViewChoice.SIMPLIFIED)
+    self.assertEqual(self.row("CameraView").value, "Simplified")
+    self.assertEqual(self.row("CameraView", Profile.COMPACT).value, "Standard")
+    galaxy = next(row for row in self.owner.snapshot(Profile.COMPACT, include_large=True).rows if row.key == "CameraView")
+    self.assertEqual((galaxy.value, galaxy.choices[-1]), ("Simplified", "Simplified"))
+    request = row_change(self.row("CameraView"))
+    assert request is not None
+    self.assertTrue(self.owner.apply(request))
+    self.assertEqual(Path(self.params.get_param_path("CameraView")).read_bytes(), b"2")
 
   def test_developer_sidebar_saved_choice_defaults_repair_and_source_guard(self):
     self.assertFalse(onroad_appearance(self.params).show_developer_sidebar)
@@ -575,7 +593,7 @@ class AppearanceSettingsTests(unittest.TestCase):
     changed.clear()
     large.press(1980, 300, state)
     large.release(1980, 300, state)
-    self.assertEqual(changed[0].row.key, "DeveloperSidebar")
+    self.assertEqual(changed[0].row.key, "CameraView")
 
     class Button:
       def __init__(self, label, value):
